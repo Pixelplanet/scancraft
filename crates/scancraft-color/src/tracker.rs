@@ -748,6 +748,12 @@ impl ColorTracker {
         corrs.iter().filter(|c| reprojection(camera, pose, c).is_some_and(|r| r.length() < tol)).count()
     }
 
+    /// Reuse the measured corners before accept consumes this frame.
+    pub fn pending_corners(&self) -> impl Iterator<Item = (Vec2, Vec3)> + '_ {
+        self.pending.iter().flat_map(|o| o.pixels.iter().zip(&o.points))
+            .filter_map(|(px, p)| Some((*px, (*p)?)))
+    }
+
     /// The pivot of the pending observation: the mean of its feature sensor points that have
     /// depth (S0/S1 pose comparisons measure about this point, not the world origin).
     fn pending_pivot(obs: &Observation) -> Option<Vec3> {
@@ -1074,6 +1080,17 @@ impl ColorTracker {
         self.last_accept = AcceptEvent::default();
     }
 
+    /// The current frame's corners and calibration are independent of the
+    /// failed local solve. Reuse them without carrying over any matches.
+    pub fn reset_at_observation(&mut self) -> bool {
+        let pending = self.pending.take();
+        let camera = self.last_camera.take();
+        self.reset();
+        self.pending = pending;
+        self.last_camera = camera;
+        self.pending.is_some()
+    }
+
     pub fn reset(&mut self) {
         self.keyframes.clear();
         if let Some(print) = &mut self.print {
@@ -1288,7 +1305,7 @@ fn apply(pose: &Transform, d: &[f32; 6]) -> Transform {
 /// Gauss-Newton on the reprojection error (Huber weights with threshold `huber`, normalised
 /// units) with a numeric Jacobian.
 #[allow(clippy::needless_range_loop)]
-fn refine_pnp(camera: &ColorCamera, start: Transform, corrs: &[&Corr], huber: f32) -> Transform {
+pub(crate) fn refine_pnp(camera: &ColorCamera, start: Transform, corrs: &[&Corr], huber: f32) -> Transform {
     let mut pose = start;
     const EPS: [f32; 6] = [1e-4, 1e-4, 1e-4, 1e-2, 1e-2, 1e-2];
     for _ in 0..6 {

@@ -16,6 +16,7 @@ pub mod image_ops;
 pub mod keyframe;
 mod landmarks;
 pub mod places;
+pub mod picture_return;
 pub mod recorder;
 pub mod registration;
 pub mod synthetic;

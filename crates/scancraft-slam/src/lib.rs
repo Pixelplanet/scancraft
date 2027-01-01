@@ -2188,6 +2188,81 @@ impl Tracker {
         self.reject_registration(0, f32::INFINITY, 0.0)
     }
 
+    /// Judge a picture pose *at that pose*. ICP must not slide along a
+    /// symmetric surface to turn a failed proposal into a successful one.
+    /// A positive first check is reported as relocalized but remains Lost.
+    /// The lock itself only re-establishes tracking. Fusion resumes on the
+    /// next frame, with its normal crop, fill and keyframe rules.
+    pub fn register_picture_return(&mut self, cloud: &PointCloud, depth: Option<&DepthMap>, proposal: Option<Transform>, confirmed: bool) -> TrackingStatus {
+        // A probe follows a failed registration. Do not count the loss a
+        // second time, undo a tentative pose, or replace its diagnostics.
+        let Some((pose, d, k)) = proposal.zip(depth).and_then(|(p, d)| Some((p, d, d.intrinsics?))) else {
+            return self.status(0, f32::INFINITY, 0., None, false);
+        };
+        let oriented: Vec<_> = cloud.points.iter().map(|p| (Vec3::from(p.position), Vec3::from(p.normal)))
+            .filter(|(_, n)| n.length_squared() > 0.5).collect();
+        let mut source = self.registration_sampler.sample(self.config.registration_voxel_mm, &oriented);
+        let full = source.len();
+        if full < MIN_ALIGN_SURFELS || !self.has_model() {
+            return self.status(0, f32::INFINITY, 0., None, false);
+        }
+        let limit = if self.leave_out_still {
+            // The same last accepted keyframe must supply the stand on
+            // capture and replay, independent of the fusion worker's pace.
+            self.fused.flush();
+            self.fused.lock().still_limit().cloned()
+        } else {
+            None
+        };
+        let unmoved = self.unmoved_points(&source, Some((d, k)));
+        if let Some(mask) = &unmoved {
+            source = joint::moved_points(&source, Some(mask));
+        }
+        if let Some(l) = &limit {
+            source.retain(|(p, _)| l.keeps(pose.transform_point3(*p)));
+        }
+        let floor = self.minimum_support(Some(d)).max(self.reference_limit());
+        let support = (floor * source.len()).div_ceil(full).max(MIN_ALIGN_SURFELS);
+        if source.len() < support {
+            return self.status(0, f32::INFINITY, 0., None, false);
+        }
+        let r = align(&source, &self.registration_model.target(), pose, &self.config.gates_mm, 0);
+        let c = self.return_conflict(&pose, d, k, limit.as_ref(), unmoved.is_some());
+        if r.inliers < support
+            || r.inlier_ratio < self.config.relocalize_min_inlier_ratio.max(self.config.min_inlier_ratio)
+            || r.rmse_mm > self.config.max_rmse_mm
+            || c > self.config.relocalize_max_visibility_conflict.min(self.config.max_visibility_conflict)
+        {
+            return self.status(r.inliers, r.rmse_mm, c, None, false);
+        }
+        if !confirmed {
+            return self.status(r.inliers, r.rmse_mm, c, None, true);
+        }
+        self.registration_limit = support;
+        self.last_fit = FitDiag::default();
+        self.fill = None;
+        self.colour_constraints = None;
+        self.limit_was_expired = self.relative_limit_expired();
+        self.end_locating();
+        self.forget_turn();
+        self.returns = Default::default();
+        self.unconfirmed = None;
+        self.weak_origin = None;
+        self.confirmed_relocation = true;
+        self.current_pose = pose;
+        self.imu_at_pose = self.latest_imu.map(|s| s.orientation.normalize());
+        self.velocity = Transform::default();
+        self.lost_frames = 0;
+        self.state = TrackingState::Tracking;
+        self.last_accepted = None;
+        self.recent = Default::default();
+        self.record_acceptance(Some(r.inliers));
+        let references = std::mem::take(&mut self.joint.references);
+        self.start_joint_history(pose, &source);
+        self.joint.references = references;
+        self.status(r.inliers, r.rmse_mm, c, None, false)
+    }
+
     fn reject_registration(&mut self, inliers: usize, rmse: f32, conflict: f32) -> TrackingStatus {
         self.last_fit.loss_reason.get_or_insert(if inliers == 0 { "no_fit" }
             else if conflict > self.config.max_visibility_conflict { "conflict" }
@@ -3838,6 +3913,10 @@ impl Tracker {
     /// [`Self::visibility_conflict`], where only model points (world) that `counts` holds for can
     /// contradict the pose.
     fn visibility_conflict_of(&self, pose: &Transform, depth: &DepthMap, k: PinholeIntrinsics, counts: impl Fn(Vec3) -> bool) -> f32 {
+        self.visibility_on(pose, depth, k, counts, |_, _| true)
+    }
+
+    fn visibility_on(&self, pose: &Transform, depth: &DepthMap, k: PinholeIntrinsics, counts: impl Fn(Vec3) -> bool, measured: impl Fn(Vec3, Vec3) -> bool) -> f32 {
         let _vc = scancraft_core::prof::span("x.visibility_conflict");
         const AGREE_MM: f32 = 4.0;
         const IN_FRONT_MM: f32 = 8.0;
@@ -3873,7 +3952,7 @@ impl Tracker {
                 let n = depth.data[((v + dv) * w + u + du) as usize];
                 n == 0 || (n as f32 - raw as f32).abs() * depth.scale_mm > EDGE_MM
             });
-            if at_edge {
+            if at_edge || !measured(s.position, p) {
                 continue;
             }
             let diff = p.y - raw as f32 * depth.scale_mm;
@@ -5139,6 +5218,31 @@ mod tests {
         assert_eq!(merges.len(), 1);
         assert_eq!(merges[0].0, 1);
         assert!(merges[0].1 > 0);
+    }
+
+    #[test]
+    fn picture_return_needs_depth_and_checks_the_pose_before_confirmation() {
+        let scene = scene();
+        let here = Transform::default();
+        let frame = observe(&scene, &here, 1);
+        let depth = depth_of(&scene, &here);
+        let mut tracker = Tracker::new();
+        tracker.register_with(&frame, Some(&depth), None);
+        tracker.skip_frame_as_lost();
+        let before = (tracker.lost_frames(), tracker.registration_limit(), tracker.last_fit().loss_reason, tracker.current_pose);
+        let far = Transform { translation: Vec3::Y * 90., ..here };
+        for (pose, measurement) in [(here, None), (far, Some(&depth))] {
+            let refused = tracker.register_picture_return(&frame, measurement, Some(pose), true);
+            assert_eq!(refused.state, TrackingState::Lost);
+            assert!(!refused.relocalized);
+        }
+        let waiting = tracker.register_picture_return(&frame, Some(&depth), Some(here), false);
+        assert!(waiting.relocalized && waiting.state == TrackingState::Lost);
+        assert_eq!((tracker.lost_frames(), tracker.registration_limit(), tracker.last_fit().loss_reason, tracker.current_pose), before);
+        assert_eq!(tracker.keyframes().len(), 1);
+        let back = tracker.register_picture_return(&frame, Some(&depth), Some(here), true);
+        assert_eq!(back.state, TrackingState::Tracking);
+        assert!(tracker.confirmed_relocation());
     }
 
     #[test]

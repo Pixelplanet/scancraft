@@ -3581,6 +3581,11 @@ impl ScanCraftApp {
                     self.locate_by_markers = marker_seed.is_some() && matches!(scan_config.tracking, scancraft_driver::TrackingMode::Marker | scancraft_driver::TrackingMode::GlobalMarker);
                     markers.seed = marker_seed;
                     markers.locate = verb == "Continuing";
+                    if markers.locate && scan_config.tracking == scancraft_driver::TrackingMode::Color {
+                        if let Some(pass) = self.passes.iter().find(|p| p.id == id) {
+                            markers.pictures = pass.rgb_keyframes.clone();
+                        }
+                    }
                     markers.turntable_region = turntable_region;
                     let worker = worker::scan_worker_in(rx, tx, config, scan_config, tracker, self.paused_flag.clone(), Arc::clone(&self.live_ai), session.clone(), model_basis, markers);
                     // The worker may still log the frame it had queued after the stop wrote the
@@ -6889,10 +6894,10 @@ impl ScanCraftApp {
             // value of SCANCRAFT_MARKER_LINE_PIECES. A replay of this session reads `enabled`.
             "marker_line_pieces": scancraft_pipeline::marker_line_pieces_record(scan_config, worker.marker_line_pieces),
         });
-        // The colour-geometry rules this pass ran with (S6): new Color turntable passes, and Feature
+        // The colour-geometry rules this pass ran with. Dense Color passes and Feature
         // ones with lit pictures, record the version they ran with; every other pass records nothing (absent = 0 = off).
         // A replay maps the recorded version back through `for_capture_version`.
-        if scancraft_pipeline::is_colour_geometry_pass(scan_config) {
+        if scancraft_pipeline::is_colour_geometry_pass(scan_config) || (scan_config.tracking == scancraft_driver::TrackingMode::Color && scan_config.light != scancraft_driver::LightSource::CrossLines) {
             let version = worker.colour_geometry_version.unwrap_or(crate::worker::COLOUR_GEOMETRY_VERSION_FOR_NEW_PASSES);
             settings["colour_geometry_version"] = serde_json::json!(version);
         }
@@ -19996,7 +20001,7 @@ pub(crate) mod tests {
 
     /// `selected`: the version the pass is told to run with (`None`: what a new pass runs with).
     fn check_colour_version(config: ScanConfig, selected: Option<u8>) {
-        let version = selected.unwrap_or(5);
+        let version = selected.unwrap_or(6);
         // Only a version chosen here also hides the platter, so that the joint fit really runs.
         let joint = selected.is_some_and(|v| v >= 2);
         let dir = temp_dir(&format!("colour-geometry-version-{:?}-{selected:?}", config.tracking));

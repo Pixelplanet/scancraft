@@ -357,6 +357,11 @@ impl SurfaceModel {
         self.mark_all_dirty();
     }
 
+    /// Read the current stand without consuming a pending live-view update.
+    pub(crate) fn still_limit(&self) -> Option<&StillLimit> {
+        self.still.limit(self.stand)
+    }
+
     pub(crate) fn stands_mixed(&self) -> bool {
         self.stands_mixed
     }

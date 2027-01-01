@@ -194,6 +194,26 @@ pub fn detect(img: &Gray, config: &FeatureConfig) -> Vec<Feature> {
 
 fn detect_rows(img: &Gray, config: &FeatureConfig, parallel: bool) -> Vec<Feature> {
     use rayon::prelude::*;
+    let chosen = ranked_corners(img, config, parallel);
+    if chosen.is_empty() {
+        return Vec::new();
+    }
+    let smooth = blur3(&blur3(img));
+    let feature = |(score, x, y): (f32, usize, usize)| {
+        let angle = orientation(&smooth, x, y);
+        let pos = Vec2::new(x as f32, y as f32);
+        Feature { pos, angle, score, descriptor: describe(&smooth, pos, angle) }
+    };
+    // Indexed collection keeps the stable Harris ranking and all tie breaks.
+    if parallel && chosen.len() >= 128 {
+        chosen.into_par_iter().with_min_len(32).map(feature).collect()
+    } else {
+        chosen.into_iter().map(feature).collect()
+    }
+}
+
+pub(crate) fn ranked_corners(img: &Gray, config: &FeatureConfig, parallel: bool) -> Vec<(f32, usize, usize)> {
+    use rayon::prelude::*;
     let (w, h) = (img.width, img.height);
     if w <= 2 * BORDER || h <= 2 * BORDER {
         return Vec::new();
@@ -242,18 +262,7 @@ fn detect_rows(img: &Gray, config: &FeatureConfig, parallel: bool) -> Vec<Featur
     chosen.sort_by(|a, b| b.0.total_cmp(&a.0));
     chosen.truncate(config.max_features);
 
-    let smooth = blur3(&blur3(img));
-    let feature = |(score, x, y): (f32, usize, usize)| {
-        let angle = orientation(&smooth, x, y);
-        let pos = Vec2::new(x as f32, y as f32);
-        Feature { pos, angle, score, descriptor: describe(&smooth, pos, angle) }
-    };
-    // Indexed collection keeps the stable Harris ranking and all tie breaks.
-    if parallel && chosen.len() >= 128 {
-        chosen.into_par_iter().with_min_len(32).map(feature).collect()
-    } else {
-        chosen.into_iter().map(feature).collect()
-    }
+    chosen
 }
 
 #[inline]

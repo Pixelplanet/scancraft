@@ -1,0 +1,277 @@
+//! Simulator tests for Color returns before and after a session boundary.
+#[path = "common/picture_sessions.rs"]
+mod picture_sessions;
+
+use picture_sessions::*;
+use scancraft_driver::mock::MockDevice;
+use scancraft_pipeline::PassPipeline;
+use scancraft_slam::{Tracker, TrackerConfig, TrackingState};
+
+fn gap(hand: bool, end: u64, missing: u64) {
+    let (config, motion) = scene(hand);
+    let mut pipe = pipeline(&config);
+    let mut tracker = tracker();
+    let mut store_ms = vec![];
+    let mut ask_ms = vec![];
+    for i in 1..=end {
+        let f = MockDevice::scan_frame(&config, &motion, i);
+        let status = pipe.process(&f, &mut tracker).unwrap();
+        if scancraft_core::prof::enabled() {
+            store_ms.push(
+                scancraft_core::prof::take_report()
+                    .iter()
+                    .find(|r| r.0 == "color.store_picture")
+                    .map_or(0., |r| r.2),
+            );
+        }
+        if status.state != TrackingState::Lost {
+            let (deg, mm) = errors(&config, &motion, i, status.current_pose);
+            assert!(deg <= 3. && mm <= 15., "prefix {i}: {deg} deg {mm} mm");
+        }
+    }
+    let before = tracker.keyframes().len();
+    eprintln!(
+        "prefix {end} gap {missing}, keys {before}, lost {} error {:?}",
+        tracker.lost_frames(),
+        errors(&config, &motion, end, tracker.current_pose)
+    );
+    assert!(before >= 2);
+    // Handheld, the scanner comes back to the beginning after losing sight
+    // of the part. On the turntable just leave out the specified pictures.
+    if hand {
+        for _ in 0..missing {
+            tracker.skip_frame_as_lost();
+        }
+    }
+    let mut first = None;
+    let mut candidate = false;
+    let mut worst = (0f32, 0f32);
+    for j in 1..=52 {
+        let i = if hand { j } else { end + missing + j };
+        let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        if hand {
+            frame.frame_index += end + missing;
+            frame.timestamp_ms += (end + missing) * motion.period_ms;
+            frame.color.as_mut().unwrap().timestamp_ms = frame.timestamp_ms;
+        }
+        let status = pipe.process(&frame, &mut tracker).unwrap();
+        if scancraft_core::prof::enabled() {
+            if let Some(r) = scancraft_core::prof::take_report()
+                .iter()
+                .find(|r| r.0 == "color.picture_return")
+            {
+                ask_ms.push(r.2);
+            }
+        }
+        if status.state == TrackingState::Lost {
+            candidate |= status.relocalized;
+            if first.is_none() {
+                assert_eq!(tracker.keyframes().len(), before);
+            }
+            continue;
+        }
+        let (deg, mm) = errors(&config, &motion, i, status.current_pose);
+        worst = (worst.0.max(deg), worst.1.max(mm));
+        assert!(deg <= 3. && mm <= 15., "wrong at {i}: {deg} deg {mm} mm");
+        first.get_or_insert(j);
+        if j >= first.unwrap() + 6 {
+            break;
+        }
+    }
+    if !store_ms.is_empty() {
+        store_ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "store median {:.3} ms, ask ms {ask_ms:.2?}",
+            store_ms[store_ms.len() / 2]
+        );
+    }
+    eprintln!("return {first:?}, worst {worst:?}");
+    assert!(candidate && first.is_some_and(|j| j * motion.period_ms <= 3000));
+}
+
+#[test]
+fn handheld_returns_to_a_known_side() {
+    gap(true, 34, 100)
+}
+
+#[test]
+#[ignore = "six long simulator passes"]
+fn printed_vase_beside_still_cube() {
+    scancraft_core::prof::set_enabled(true);
+    for missing in [200, 60] {
+        for extra in [0, 8, 16] {
+            gap(false, 240 - missing + extra, missing);
+        }
+    }
+    scancraft_core::prof::set_enabled(false);
+}
+
+// Compare on the very same inputs, including the first good picture after
+// losing the surface. This side of the vase has never been in the index.
+fn short_losses(failures: &[u64], gap: std::ops::Range<u64>, end: u64) {
+    let (config, mut motion) = scene(false);
+    motion.still_things = &[];
+    motion.turntable_step_rad = 0.75f32.to_radians();
+    let (mut old, mut new) = (versioned(&config, 5), versioned(&config, 6));
+    let (mut a, mut b) = (tracker(), tracker());
+    let mut missed = 0;
+    for i in 1..=end {
+        if gap.contains(&i) {
+            continue;
+        }
+        let mut frame = MockDevice::scan_frame(&config, &motion, i);
+        if failures.contains(&i) {
+            frame.depth = None;
+        }
+        // No depth source produced a cloud. Count the dropped frame in
+        // both trackers just as a failed registration would.
+        let run = |pipe: &mut PassPipeline, t: &mut Tracker| {
+            pipe.process(&frame, t)
+                .unwrap_or_else(|| t.skip_frame_as_lost())
+        };
+        let expected = run(&mut old, &mut a);
+        let got = run(&mut new, &mut b);
+        assert_eq!(
+            (got.state, got.current_pose, got.keyframe),
+            (expected.state, expected.current_pose, expected.keyframe),
+            "frame {i}"
+        );
+        assert_eq!(b.lost_frames(), a.lost_frames(), "lost count at {i}");
+        assert_eq!(
+            b.registration_limit(),
+            a.registration_limit(),
+            "support at {i}"
+        );
+        assert_eq!(
+            b.last_fit().loss_reason,
+            a.last_fit().loss_reason,
+            "reason at {i}"
+        );
+        if expected.state == TrackingState::Lost {
+            missed += 1;
+        }
+        if failures.contains(&(i - 1)) || i == gap.end || i == end {
+            assert!(
+                matches!(
+                    expected.state,
+                    TrackingState::Tracking | TrackingState::Slow
+                ),
+                "v5 failed at {i}"
+            );
+        }
+    }
+    assert!(
+        missed > 0,
+        "the baseline must have had a loss to recover from"
+    );
+}
+
+#[test]
+fn short_loss_at_a_new_side_keeps_the_next_picture() {
+    short_losses(&[16], 0..0, 25);
+}
+
+#[test]
+fn short_losses_three_times_on_the_first_turn() {
+    short_losses(&[13, 30, 47], 0..0, 57);
+}
+
+#[test]
+fn short_loss_across_a_delivery_gap_keeps_the_old_poses() {
+    short_losses(&[16], 17..21, 38);
+}
+
+#[test]
+#[ignore = "first turn and three continuations"]
+fn continue_printed_writes_only_at_known_sides() {
+    let (_, mut motion) = scene(false);
+    motion.still_things = &[];
+    let (mut original, pictures) = session(&motion, 137);
+    let keys = original.keyframes().to_vec();
+    resume(&mut original, &pictures, &motion, 121, 0, true);
+    for (start, refuse) in [(61, 0), (201, 38)] {
+        let mut map = Tracker::from_keyframes(
+            TrackerConfig {
+                fusion_voxel_mm: 0.8,
+                ..Default::default()
+            },
+            keys.clone(),
+        );
+        resume(&mut map, &pictures, &motion, start, refuse, true);
+    }
+}
+
+#[test]
+fn continue_plain_vase_uses_the_checked_shape_sweep() {
+    let (_, mut motion) = scene(false);
+    motion.still_things = &[];
+    motion.part.printed_deg = 0.;
+    let (mut map, pictures) = session(&motion, 15);
+    resume(&mut map, &pictures, &motion, 121, 10, false);
+    resume(&mut map, &[], &motion, 121, 10, false);
+}
+
+#[test]
+#[ignore = "first turn with four identical labels"]
+fn continue_repeated_labels_stays_locating() {
+    let (_, mut motion) = scene(false);
+    motion.still_things = &[];
+    motion.part.repeats_around_only = true;
+    motion.texture_repeat_cells = 9;
+    motion.texture_cell_mm = 38. * std::f32::consts::TAU / 36.;
+    let (mut map, pictures) = session(&motion, 137);
+    resume(&mut map, &pictures, &motion, 121, 16, false);
+}
+
+#[test]
+fn continued_colour_keeps_joint_evidence_inside_the_pass_volume() {
+    use scancraft_pipeline::{
+        pipeline_with, turntable::infer_pass_region, ColourGeometryOptions, PipelineOptions,
+    };
+    let (config, mut motion) = scene(false);
+    motion.still_things = &[];
+    let (mut map, pictures) = session(&motion, 36);
+    // Stand in for a saved volume. Only use the kept model to measure it.
+    let region = infer_pass_region(&map, &Default::default()).expect("volume from first session");
+    let options = PipelineOptions {
+        turntable_pass_region: Some(region),
+        colour_geometry: ColourGeometryOptions::for_capture_version(6).unwrap(),
+        leave_out_still: true,
+        ..Default::default()
+    };
+    let mut pipe = pipeline_with(&config, 80., 228., &options).unwrap();
+    pipe.force_turntable_no_support(None);
+    assert!(map.begin_locating());
+    pipe.start_locating(&map);
+    pipe.restore_colour_views(&map, &pictures);
+    let mut worst = (0f32, 0f32);
+    let (mut placed, mut joint, mut fused) = (0, 0, 0);
+    for step in 1..=28 {
+        let i = step + 3;
+        let mut f = MockDevice::scan_frame(&config, &motion, i);
+        f.frame_index = step;
+        f.timestamp_ms = motion.period_ms * step;
+        f.color.as_mut().unwrap().timestamp_ms = f.timestamp_ms;
+        let status = pipe.process(&f, &mut map).unwrap();
+        if map.is_locating() {
+            assert!(status.keyframe.is_none());
+            continue;
+        }
+        assert!(pipe.turntable_object_region().is_some());
+        if status.state != TrackingState::Lost {
+            let (deg, mm) = errors(&config, &motion, i, status.current_pose);
+            worst = (worst.0.max(deg), worst.1.max(mm));
+            assert!(deg <= 3. && mm <= 15., "wrong at {i}: {deg} deg {mm} mm");
+            placed += 1;
+            fused += usize::from(status.keyframe.is_some());
+            joint += usize::from(
+                map.last_fit()
+                    .joint
+                    .as_ref()
+                    .is_some_and(|fit| fit.colour_support >= 8),
+            );
+        }
+    }
+    eprintln!("pass volume: placed {placed}, joint {joint}, stored {fused}, worst {worst:?}");
+    assert!(joint >= 20 && fused > 0);
+}
