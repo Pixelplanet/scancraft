@@ -2,7 +2,7 @@
 //!
 //! The session searches for the platter again while it looks for its place, and a face of the part
 //! can look like one. A support measured in the first session is trusted; one found now has to be
-//! one that the pass can have stood on.
+//! one that the pass can have stood on, or stand where that measured one stood.
 
 use crate::TurntableRegion;
 use glam::{IVec2, IVec3, Vec2, Vec3};
@@ -114,6 +114,11 @@ impl PassSurface {
         Self { surface: points.clone(), near, views: points, axis: axis.map(|a| (a, a)) }
     }
 
+    /// Whether `normal` (pass frame) stands square to the pass's axis.
+    pub(crate) fn parallel(&self, normal: Vec3) -> bool {
+        self.axis.is_none_or(|(axis, _)| normal.angle_between(axis).to_degrees() <= MAX_AXIS_TILT_DEG)
+    }
+
     fn square(&self, normal: Vec3, axis: Vec3, when: &str) -> bool {
         let tilt = normal.angle_between(axis).to_degrees();
         if tilt > MAX_AXIS_TILT_DEG {
@@ -123,7 +128,8 @@ impl PassSurface {
     }
 
     /// The check that is possible before the place is found, `region` in the sensor frame: size
-    /// and tilt against what the pass's views saw.
+    /// and tilt against what the pass's views saw. A real support fails it too once the scanner
+    /// was moved, so a failure is no refusal: see `TurntableFilter::doubtful`.
     pub(crate) fn fits_the_views(&self, region: &TurntableRegion) -> bool {
         if self.axis.is_some_and(|(_, seen)| !self.square(region.normal, seen, "used to find the place")) {
             return false;
@@ -176,6 +182,17 @@ impl PassSurface {
         part
     }
 
+    /// Whether the volume keeps the part in the placed frame (`frame`: its points, pass frame).
+    pub(crate) fn keeps_frame(&self, volume: &TurntableRegion, frame: impl Iterator<Item = Vec3>) -> bool {
+        // Platter points beside the foot lie in the plane, so the band says nothing here.
+        let part = Cost::of(volume, self.part_of(volume, frame.collect()).into_iter());
+        let kept = part.kept + part.lost < MIN_POINTS || part.lost_share() <= MAX_LOST_SHARE;
+        if !kept {
+            log::info!("turntable: support not used, {:.0} % of this frame's part lost", 100.0 * part.lost_share());
+        }
+        kept
+    }
+
     /// Whether the pass can have stood on this support: `volume` in the pass frame, `frame` the
     /// points of the placed frame there.
     pub(crate) fn carries(&self, volume: &TurntableRegion, frame: impl Iterator<Item = Vec3>) -> bool {
@@ -183,14 +200,11 @@ impl PassSurface {
             return false;
         }
         let surface = Cost::of(volume, self.surface.iter().copied());
-        // Platter points beside the foot lie in the plane, so the band says nothing here.
-        let part = Cost::of(volume, self.part_of(volume, frame.collect()).into_iter());
-        let frame_kept = part.kept + part.lost < MIN_POINTS || part.lost_share() <= MAX_LOST_SHARE;
-        let carries = surface.keeps_nearly_all() && frame_kept;
+        let carries = self.keeps_frame(volume, frame) && surface.keeps_nearly_all();
         log::info!(
-            "turntable: support {}: of the pass's surface {:.0} % lost and {:.0} % in its plane, of this frame's part {:.0} % lost",
+            "turntable: support {}: of the pass's surface {:.0} % lost and {:.0} % in its plane",
             if carries { "carries the pass" } else { "not used" },
-            100.0 * surface.lost_share(), 100.0 * surface.band_share(), 100.0 * part.lost_share()
+            100.0 * surface.lost_share(), 100.0 * surface.band_share()
         );
         carries
     }

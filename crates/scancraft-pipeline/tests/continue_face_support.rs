@@ -215,3 +215,13 @@ fn a_steeply_seen_platter_is_accepted_in_both_sessions() {
     assert_only_platter("second session", &b, elevation);
     assert!(b.lost_before <= 1 && b.lost_after.is_empty() && b.max_rot_deg < 3.0, "{b:?}");
 }
+
+/// The scanner was moved 90 mm back between the sessions: the platter no longer stands where the
+/// pass's views saw their part, and it still has to be found (review, 2026-12-31).
+#[test]
+fn a_moved_scanner_still_finds_the_pass() {
+    let first = MockMotion::default();
+    let second = MockMotion { camera_distance_mm: Some(420.0), ..first };
+    let (_, b) = split(&first, &second);
+    assert!(b.tracked >= 70 && b.lost_after.is_empty() && b.max_rot_deg < 3.0 && b.max_trans_mm < 8.0, "{b:?}");
+}
