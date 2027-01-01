@@ -908,6 +908,14 @@ for this test. The markers stayed on the turntable when the part moved.
   and Align All puts one raw scraper scan 178 degrees over and calls it Good. **Open:** the judgement, not the
   search: count openings against a placement for one face too, not only through a wall.
 
+- **Keyframe free space, 2027-01-01** ([measurement](reports/2027-01-01-align-sees-through.md)).
+  With the original cameras and a measured table, five of the eight wrong winners of the nine
+  with moved turns have **zero** points seen through by two cameras at 0.5 mm margin.
+  Four have none even with one camera. On the twelve, the folds often contradict the views,
+  but other wrong placements can survive with more overlap than the right one. A clean
+  free-space test cannot settle a half turn. The diagnostic is in `align_honest through`.
+  No change to the judge or the app. Moved turns stay off.
+
 **2026-12-25, Align All's tree order and verdicts** ([report](reports/2026-12-25-align-contested.md)):
 the wrong Good has two causes, both now acted on in `scancraft-align`. (a) The tree took an overlap
 confirmed only by the seeded reverse ICP before a wall pair found in both directions; the order now

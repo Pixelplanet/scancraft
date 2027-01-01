@@ -2,11 +2,16 @@
 
 Base `ab039431` on `agent/align-judge`. See [the missing ends](2026-12-31-align-missing-end.md).
 
+**Stop after measurement.** The views expose many folds, but several half turns
+leave no repeated free-space conflict at all. The distributions meet at zero. There
+is no positive separation threshold for these cases. No change to Align, Align All,
+the app or the default for moved turns. The 240 fresh cases are still unused.
+
 ## Checklist
 
 - [x] Record the rules before measurement.
 - [ ] Give the original scenes views and measure the truth and rivals on 9 + 12 + 60 cases.
-- [ ] Decide whether the evidence separates right from wrong before building the judgement.
+- [x] Decide whether the evidence separates right from wrong before building the judgement.
 - [ ] Record the outcome of each rule, remaining work and checks for real recordings.
 - [ ] Check the alignment tests and workspace, update issue 2.10.
 
@@ -69,3 +74,53 @@ cargo run --release -j4 -p scancraft-align --example align_honest -- through-den
   drifting linearly from −0.5° to +0.5° about table Y through the part origin, and
   −1 to +1 mm along Z, leaving the points fixed. This tests one relative pose error,
   not every drift or a new fusion of the frames.
+
+## The nine
+
+The exact placement and all 24 right candidate rows give **0%** with two cameras at
+every margin. Of 132 wrong rows, **34, 38, 39 and 41** also give zero at 0, 0.5, 1
+and 2.5 mm respectively. Candidate rows include repeat fits of the same placement.
+They are not independent trials.
+
+Before and after are the shipped decision at the default settings. The remaining
+columns describe the diagnostic run with moved turns on, before any use of the views.
+The winner is the Align All pose for triples and the pair result otherwise.
+All numbers in the five measurement columns are percentages of points at that winner.
+
+- **One**, **two** count at least one and two cameras respectively with 0.5 mm margin.
+  **1 mm** uses two cameras with a larger margin. **Part** and **Dense** repeat
+  **two** without filling the table background and with the finer renderer respectively.
+- **Silent** counts wrong pair candidates with zero in **two** among those scoring at
+  least as high as the best right candidate. With no right candidate count all wrong
+  ones. A dash means no wrong candidate scores that high. The judge also has special
+  wall and graph rules, so score alone does not determine the winner.
+
+| Case | Before | After | Moved turns | One | Two | 1 mm | Part | Dense | Silent |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| work 261 | wrong Good | wrong Good | wrong | 0.205 | 0.068 | 0.060 | 0.060 | 0.205 | 0/8 |
+| work 341 | wrong Good | wrong Good | wrong | 0 | 0 | 0 | 0 | 0 | 6/6 |
+| work 362 | wrong Good | wrong Good | wrong | 0.473 | 0.255 | 0.194 | 0.206 | 0.461 | 0/9 |
+| work 381 | wrong Good | wrong Good | wrong | 0 | 0 | 0 | 0 | 0 | 6/16 |
+| work 461 | wrong Good | wrong Good | wrong | 0 | 0 | 0 | 0 | 0.010 | 6/6 |
+| work 470 pass 2 | wrong Good | wrong Good | right | 0 | 0 | 0 | 0 | 0 | – |
+| held 332 | wrong Good | wrong Good | wrong | 0.009 | 0 | 0 | 0 | 0.006 | 6/6 |
+| held 360 | wrong Good | wrong Good | wrong | 0 | 0 | 0 | 0 | 0 | 6/16 |
+| held 393 | wrong Good | wrong Good | wrong | 2.639 | 1.763 | 1.505 | 0 | 1.801 | – |
+
+**Why stop here.** In work 341 the wrong half turn is 42.87 mm out and scores
+0.669 against 0.332 for the best right placement. Even a single camera finds no
+conflict at 0.5 mm in either rendering. In the first render, work 381, work 461
+and held 360 also give zero with one camera. Held 360 has no right candidate.
+At two cameras even removing the entire depth margin leaves the same five wrong
+winners at zero as at 0.5 mm. Only work 261, work 362 and held 393 have repeated
+evidence against the wrong winner. Work 470 is already right with moved turns.
+Even crediting a correct replacement in each of those three would explain only
+four of the required seven with this direct test.
+
+The finer render reduces the wrong zero count from 38 to 24 at 0.5 mm.
+Work 341, work 381 and held 360 still have zero at the winner. Work 461 and
+held 332 each gain **one point** in one direction, none in the other. Counting
+one point would violate the requirement to tolerate flying pixels. And at zero
+margin a right pose with drift reaches 0.097% in the dense render. The scanner
+needs to measure something behind an opening for the opening to help. A small hole
+seen obliquely may leave no full 3 × 3 block neighbourhood clear of the rim.
