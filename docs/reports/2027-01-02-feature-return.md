@@ -51,3 +51,56 @@ No picture proposal reached the pose fit on these ten runs. Some had almost no m
 3. Keep 3° and 15 mm. For F75, XF and XFs require agreement with both the platter and the ungapped base. For F2 and F3 compare motion from the stored frame at the same side to the measured return, using the platter step between their times. Also check the step from the last placed picture before each gap to the first placement after it. Give disagreement with the ungapped base separately for these two. Use the nearest previously stored side by wrapped platter angle, excluding the current frame. When testing a return use keys from before the interruption.
 4. Score the same gaps on the base. No newly returned picture may be wrong and total wrong placements may not exceed the base. Count literal first pictures separately from the first accepted returns.
 5. Keep the supplied sticker poses for turn1, including the scoring limitation at the end. Apply the same 3° and 15 mm limits.
+
+## 3. Integrated replays
+
+### turn1
+
+The base and branch match on all 928 rows before the scoring cut, including the 150 not placed. The first accepted return is at 102.029 s. There are 78 additional stored frames and no placements on unfamiliar sides. The largest error of any accepted return was 1.97° and 7.27 mm.
+
+| Trial | Right | Wrong | Refused on known sides | Other sides placed |
+|---|---:|---:|---:|---:|
+| Base | 0 | 0 | 774 | 0 |
+| Shape required on both checks and following frames | 222 | 0 | 552 | 0 |
+| Also check retained free space on following frames, shipped on this branch | 316 | 0 | 458 | 0 |
+| Also keep recent confirmations and allow local colour evidence on a new dropout | 357 | 9 | 408 | 0 |
+| Extra confirmation history alone | 316 | 0 | 458 | 0 |
+
+The nine failures were all beyond the final sticker measurement. All nine passed the independent three-sticker comparison. I kept the original score and left both experiments out. Keeping more confirmations gave no benefit on its own. No limits changed. The chosen return recovers 40.8% of all known sides and 44.4% of the 711 remaining after excluding explicit near holds. The latter is a proxy for range, since absence of a hold does not prove that the entire part was in range. Even on that denominator the target of 356 is missed by 40.
+
+### Ungapped Feature controls
+
+I used the supplied base executable with the same version 6 options as the branch for both gapped and ungapped comparisons. The base placed every ungapped picture. Error is the maximum step discrepancy from the first placed frame to each later one against the frozen platter reference, with mm measured on the object. The earlier estimates in the scoring note used a different run. The maximum discrepancies here are larger. A fitted steady turn is an evaluation proxy. The numbers cannot distinguish speed variation from tracker drift.
+
+| Pass | Frozen °/s | Max ° | Max mm | Rows | Changed rows | Median tracked ms base / branch |
+|---|---:|---:|---:|---:|---:|---:|
+| F2 | 4.19934 | 18.03 | 20.37 | 1320 | 0 | 48.4 / 47.6 |
+| F3 | 11.86494 | 51.61 | 57.51 | 1037 | 0 | 54.1 / 54.1 |
+| F75 | 4.22983 | 3.42 | 5.60 | 1211 | 0 | 55.0 / 52.6 |
+| XF | 11.96150 | 1.99 | 4.05 | 1353 | 0 | 53.7 / 54.7 |
+| XFs | 4.17279 | 3.75 | 3.94 | 1675 | 0 | 48.4 / 48.5 |
+
+F2, F3 and F75 reached the lower bound of the allowed rate fit. I checked the earlier local ungapped replays of these three. Their logged states, poses and keyframes were identical to the new base. I did not refit the reference on any gapped or candidate run.
+
+### Feature gaps
+
+Counts start at the first gap, excluding omitted pictures. Both versions have exactly the same placements, poses, states, keyframes and paired timestamps on all 9,292 retained rows including the prefixes. The two wrong columns count failures under the frozen rules and the next column counts disagreements over either limit with the ungapped base. No new placement or new error came from the picture search.
+
+| Pass | Gap | Placed each | Wrong base | Wrong branch | Outside ungapped limits | Pictures refused before first return in each interval |
+|---|---:|---:|---:|---:|---:|---|
+| F2 | 60 | 979 | 0 | 0 | 4 | 1, 1, 1 |
+| F2 | 200 | 0 | 0 | 0 | 0 | all, all, all |
+| F3 | 60 | 498 | 134 | 134 | 498 | all, 4, 1 |
+| F3 | 200 | 144 | 19 | 19 | 144 | all, 1, 78 |
+| F75 | 60 | 883 | 91 | 91 | 0 | 1, 1, 1 |
+| F75 | 200 | 0 | 0 | 0 | 0 | all, all, all |
+| XF | 60 | 1007 | 0 | 0 | 0 | 2, 1, 1 |
+| XF | 200 | 235 | 0 | 0 | 0 | 176, all, 1 |
+| XFs | 60 | 1291 | 126 | 126 | 0 | 1, 1, 1 |
+| XFs | 200 | 142 | 142 | 142 | 0 | all, all, 194 |
+
+All 30 literal first pictures were refused on both versions. Of the 19 intervals with a return, 15 first placements passed. Three failed on F3 (steps of 4.22° / 6.40 mm, 3.43° / 3.67 mm and 6.67° / 9.28 mm). One failed on XFs at 200 by the absolute platter comparison despite a step of 2.93° / 3.23 mm. The small displacement errors and larger angle errors can coexist because the step measures displacement on the object.
+
+### Cost
+
+Logged processing time on the same laptop, release, one replay at a time, eight cores. Over the 13,355 placed control pictures the median went from 51.5 to 50.8 ms. Ungapped alone it went from 51.7 to 51.2 ms. The pooled tracking limit passed. Individual runs varied, notably F3 with 60 omitted at 52.7 to 56.2 ms and 200 at 56.7 to 58.7 ms. Median lost cost was 49.9 ms on 2,533 control rows and 45.3 ms after the turn1 cut excluding near holds. The supplied turn1 base prefix was much slower (99.35 vs 44.6 ms tracked) and is unsuitable for inferring a speedup. An interrupted timing run was discarded and repeated in isolation.
