@@ -11,3 +11,35 @@
 
 Choose thresholds on `turn1` and XF; run the others once at the end. Do not move a limit until a pass gets through. If one is not met, say which.
 
+
+## 1. Picture search alone
+
+Release replay at 3208e662. I asked the existing search separately after registration, before adding the current view. I measured corners independently from the RGB frame and registration depth on stored frames. The search saw the current poses of kept frames only. Its proposals never went into the tracker. These are raw answers, before the surface check or confirmation. No axis or turn rate went into the search.
+
+The turn1 pose, state, keyframe and timestamp fields matched the supplied base on all 2,647 rows. All 1,719 pictures from 43.750 s were queried. The 186 prefix keys gave 172 usable views. A known side is within 4° of a prefix key by the stickers. The scorer compares each answer to that key corrected by the measured relative turn. I kept all 774 known sides as the conservative denominator, including 63 held as too near.
+
+| turn1 | Asked | Found | Right | Wrong | No neighbourhood | Too little motion | Too few pairs | Fit refused |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Known, supplied score | 774 | 543 | 531 | 12 | 99 | 1 | 86 | 45 |
+| Other | 945 | 0 | 0 | 0 | 945 | 0 | 0 | 0 |
+
+All 12 errors occurred between 124.519 and 125.038 s. The last sticker sample is 125.183 s after the **first camera picture**, 124.144 s after the first processed depth frame. Interpolation holds that last angle for the remaining 18 pictures. For an independent check I matched the centres of three moving platter stickers in each of those 18 pictures to the closest three-centre pattern on the first turn. Across the 54 centres the median difference was 0.31 px, maximum 0.67 px. Using the sticker reference at those paired first-turn times gives 543 right and zero wrong. The official score above is unchanged. Even counting only its 531 right proposals clears the 258 threshold for part 2.
+
+### Dark Feature recordings
+
+One replay per gap size. Each omits three blocks beginning at 12%, 40% and 68% of the original processed sequence, rounded down. Every retained picture from the first gap onward was queried, even if shape had already recovered. The recorded settings leave the old joint tracker off here. The separate search can use later views from frames placed by shape. The lost column counts only pictures the base did not place. The independent replay of XF with 60 omitted matched the uninstrumented base on all logged poses, states, keyframes and timestamps.
+
+| Pass | Gap | Asked | Base lost | Found | Right | Wrong | Under two views | No neighbourhood | No history | Too little motion | Pairs or fit |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| F2 | 60 | 982 | 3 | 0 | 0 | 0 | 805 | 45 | 0 | 132 | 0 |
+| F2 | 200 | 562 | 562 | 0 | 0 | 0 | 562 | 0 | 0 | 0 | 0 |
+| F3 | 60 | 733 | 235 | 0 | 0 | 0 | 0 | 369 | 0 | 364 | 0 |
+| F3 | 200 | 313 | 169 | 0 | 0 | 0 | 0 | 183 | 0 | 130 | 0 |
+| F75 | 60 | 886 | 3 | 0 | 0 | 0 | 454 | 393 | 0 | 39 | 0 |
+| F75 | 200 | 466 | 466 | 0 | 0 | 0 | 466 | 0 | 0 | 0 | 0 |
+| XF | 60 | 1011 | 4 | 0 | 0 | 0 | 33 | 774 | 1 | 203 | 0 |
+| XF | 200 | 591 | 356 | 0 | 0 | 0 | 591 | 0 | 0 | 0 | 0 |
+| XFs | 60 | 1294 | 3 | 0 | 0 | 0 | 0 | 246 | 3 | 1045 | 0 |
+| XFs | 200 | 874 | 732 | 0 | 0 | 0 | 0 | 0 | 3 | 871 | 0 |
+
+No picture proposal reached the pose fit on these ten runs. Some had almost no measured corners on the part. Even with up to 318 usable views on F3, there was no unique close group or too little moving detail. The supplied sticker scorer has no individual reference files for these five recordings. Zero answers means zero errors to score for the picture search alone. It says nothing about errors in shape recovery.
