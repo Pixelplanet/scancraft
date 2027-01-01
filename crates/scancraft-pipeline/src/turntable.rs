@@ -7,7 +7,7 @@
 //! (the object and anything turning with it). An object-frame crop also masks depth
 //! for the visibility check and carving.
 
-use crate::continued::PassSurface;
+use crate::continued::{Fit, PassSurface};
 use crate::{DepthSource, FrameGeometry};
 use glam::{Vec2, Vec3};
 use scancraft_core::{PointCloud, SensorFrame};
@@ -477,7 +477,8 @@ pub struct TurntableFilter {
     candidate: bool,
     /// A support found while locating that does not fit the pass's views: a face of the part, or
     /// the platter seen by a scanner that was moved. It cuts only in its turn, between whole
-    /// frames, and is judged at the lock in the pass's frame.
+    /// frames, and is judged at the lock in the pass's frame. One that is likely the turntable
+    /// ([`Fit::Likely`]) has the first turn.
     doubtful: Option<RegionEstimate>,
     /// While locating: cut this frame with `doubtful`.
     using_doubtful: bool,
@@ -1727,6 +1728,11 @@ impl TurntableFilter {
                     (self.doubtful, self.using_doubtful) = (None, false);
                     estimate = Some(e);
                 } else if self.locating && !self.using_doubtful {
+                    // The first turn goes to what is likely the turntable: on a turning platter
+                    // the place is found by the first frames or not at all.
+                    if self.doubtful.is_none() && self.pass_surface.as_ref().is_some_and(|s| s.judge(&e.region) == Fit::Likely) {
+                        (self.using_doubtful, self.using_pass_candidate, self.candidate_frames) = (true, false, 0);
+                    }
                     self.doubtful = Some(e);
                 }
             }
@@ -1833,7 +1839,7 @@ impl TurntableFilter {
     fn may_adopt(&self, found: &RegionEstimate, cloud: &PointCloud) -> bool {
         let Some(surface) = &self.pass_surface else { return true };
         if self.locating {
-            return surface.fits_the_views(&found.region);
+            return surface.judge(&found.region) == Fit::Fits;
         }
         let trusted = self.reckon.lost == 0 && !self.reckon.unconfirmed;
         let Some(pose) = self.reckon.current().filter(|_| trusted) else { return false };
