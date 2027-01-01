@@ -957,6 +957,8 @@ pub struct Tracker {
     colour_constraints: Option<ColourConstraints>,
     /// Armed per frame by the pipeline: the pose comes from the joint colour + geometry fit.
     joint_colour: bool,
+    /// See [`Tracker::set_joint_needs_matches`].
+    joint_needs_matches: bool,
     /// See [`Tracker::set_joint_return`].
     joint_return: bool,
     /// See [`Tracker::set_shape_must_hold`].
@@ -1065,6 +1067,7 @@ impl Tracker {
             last_fit: FitDiag::default(),
             colour_constraints: None,
             joint_colour: false,
+            joint_needs_matches: false,
             joint_return: false,
             shape_must_hold: false,
             colour_must_return: false,
@@ -1351,6 +1354,13 @@ impl Tracker {
     /// Arm the joint colour+geometry fit for the frame being registered (stage S4).
     pub fn set_joint_colour(&mut self, enabled: bool) {
         self.joint_colour = enabled;
+    }
+
+    /// For a continued pass inside a capture volume: a tracked frame without enough colour
+    /// matches, whose surface holds its turn, is placed by the plain fit as the first session
+    /// placed its frames. The joint fit has nothing to add there, and followed or dropped them.
+    pub fn set_joint_needs_matches(&mut self, needs: bool) {
+        self.joint_needs_matches = needs;
     }
 
     /// Lets two pictures that agree bring the joint fit back where no motion is known to check
@@ -2558,7 +2568,13 @@ impl Tracker {
         // The joint colour + geometry fit decides the frame. The chain below only runs to
         // re-locate a pass it could not place for a few frames, and what it finds needs the same
         // evidence (`joint_vouches`).
-        let joint = self.joint_colour && self.colour_pose && !self.recovery_only;
+        let mut joint = self.joint_colour && self.colour_pose && !self.recovery_only;
+        if joint && self.joint_needs_matches && self.lost_frames == 0 && self.unconfirmed.is_none() {
+            let matches = self.colour_constraints.as_ref().map_or(0, |c| c.obs.len());
+            let at = self.current_pose;
+            // (A round or flat part without matches stays with the joint fit, which drops it.)
+            joint = matches >= self.config.joint_colour.weak_proposal_inliers || !self.shape_holds_at(&source, &target, &at);
+        }
         let mut joint_misfit = None;
         if joint {
             if let Some((r, c, label, misfit)) = self.joint_frame(&source, &target, depth) {
@@ -4393,7 +4409,7 @@ mod tests {
     }
 
     /// A bumpy, non-symmetric surface patch ~120 x 120 mm with normals, in world coordinates.
-    fn scene() -> Vec<(Vec3, Vec3)> {
+    pub(super) fn scene() -> Vec<(Vec3, Vec3)> {
         let height = |x: f32, z: f32| {
             8.0 * (x * 0.05).sin() * (z * 0.07).cos() + 15.0 * (-((x - 20.0).powi(2) + (z + 10.0).powi(2)) / 400.0).exp()
                 + 0.04 * x
@@ -5651,6 +5667,32 @@ mod tests {
         assert_eq!(pass.picture_views().iter().map(|v| v.frame).collect::<Vec<_>>(), ids[1..3]);
         pass.rollback_capture(0);
         assert!(pass.picture_views().is_empty());
+    }
+
+    /// At the limit the views of discarded frames make room: a part that is scanned again gets
+    /// views again (join review, 2027-01-01).
+    #[test]
+    fn hidden_picture_views_make_room_for_new_ones() {
+        let frame = |id: u64, x: f32| {
+            let points = (0..80).map(|i| ([i as f32, 300., 0.], [0i8, -127, 0])).collect();
+            let pose = Transform::from_translation(Vec3::new(x, 0., 0.));
+            Keyframe::from_data(KeyframeData { id, pose, rmse_mm: 0., visibility_conflict: 0., new_points: 0, discarded: false, keyframe: true, imu: None, centroid: Vec3::new(0., 300., 0.), points, view: None, registration: Vec::new(), coarse_voxels: None, leave_out_still: false })
+        };
+        let full = MAX_PICTURE_VIEWS as u64;
+        let add = |t: &mut Tracker, frame| t.add_picture_view(PictureView { frame, ..Default::default() }).is_some();
+        // A view per frame up to the limit, discarded from the 160th; then those places again.
+        let again = |i: u64| full + i;
+        let frames = (0..full).map(|i| frame(i, i as f32 * 12.)).chain((160..full).map(|i| frame(again(i), i as f32 * 12.)));
+        let mut pass = Tracker::from_keyframes(TrackerConfig::default(), frames.collect());
+        pass.set_discarded_many(&(160..full).map(|i| (again(i), true)).collect::<Vec<_>>());
+        assert!((0..full).all(|i| add(&mut pass, i)));
+        let mut flags: Vec<(u64, bool)> = (160..full).map(|i| (i, true)).collect();
+        flags.extend((160..full).map(|i| (again(i), false)));
+        pass.set_discarded_many(&flags);
+        let got = (160..full).filter(|&i| add(&mut pass, again(i))).count();
+        assert_eq!(got as u64, full - 160, "every frame of the new scan gets a view");
+        assert_eq!(pass.picture_views().len(), MAX_PICTURE_VIEWS);
+        assert_eq!(pass.placed_views(pass.picture_views()).len(), MAX_PICTURE_VIEWS);
     }
 
     #[test]
@@ -7624,6 +7666,23 @@ mod joint_s4_tests {
         assert_eq!(status.state, TrackingState::Lost, "{status:?}");
         assert_eq!(tracker.last_fit().verdict, Some(JointVerdict::Dropped));
         assert_eq!(tracker.fused_points().len(), fused, "nothing is fused at a refused pose");
+    }
+
+    /// [`Tracker::set_joint_needs_matches`]: a frame without colour matches goes to the plain
+    /// fit only where its shape holds the turn. A round part stays with the joint fit.
+    #[test]
+    fn without_matches_only_a_shape_that_holds_leaves_the_joint_fit() {
+        for (name, surface, joint) in [("round", cylinder(), true), ("shaped", super::tests::scene(), false)] {
+            let mut tracker = Tracker::new();
+            tracker.set_frame_context(0, 0, true);
+            tracker.set_joint_colour(true);
+            tracker.register_frame(&observe(&surface, &Transform::default(), 1));
+            tracker.set_joint_needs_matches(true);
+            tracker.set_frame_context(1, 100, true);
+            let status = tracker.register_frame(&observe(&surface, &Transform::default(), 2));
+            assert_eq!(tracker.last_fit().verdict.is_some(), joint, "{name}: {status:?}");
+            assert!(joint || status.state == TrackingState::Tracking, "{name}: {status:?}");
+        }
     }
 
     /// Constraints alone change nothing: only the armed joint fit reads them.

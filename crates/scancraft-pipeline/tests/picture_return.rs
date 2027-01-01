@@ -568,3 +568,178 @@ fn a_capture_seeded_from_other_passes_is_not_told_its_pictures_cannot_say() {
     let status = pipe.process(&MockDevice::scan_frame(&config, &motion, 121), &mut map).unwrap();
     assert!(status.locating && !status.pictures_unusable);
 }
+
+/// A Color pass of the desk scene, continued with the scanner `farther_mm` farther away than it
+/// stood: the pictures answer only near where they were taken, so after a while the shape is
+/// asked too. Returns the picture the pass was placed on, if it was.
+fn continue_moved(hand: bool, farther_mm: f32, count: u64) -> Option<u64> {
+    use scancraft_driver::{mock::MockMotion, ScanConfig};
+    let config = ScanConfig {
+        tracking: scancraft_driver::TrackingMode::Color,
+        turntable_mode: if hand { scancraft_driver::TurntableMode::HandheldFreeform } else { scancraft_driver::TurntableMode::TurntableContinuous },
+        ..Default::default()
+    };
+    let first = MockMotion::default();
+    let second = MockMotion { camera_distance_mm: Some(if hand { 280. } else { 330. } + farther_mm), ..first };
+    let build = || {
+        let opts = scancraft_pipeline::PipelineOptions {
+            colour_geometry: scancraft_pipeline::ColourGeometryOptions::for_capture_version(6).unwrap(),
+            ..Default::default()
+        };
+        scancraft_pipeline::pipeline_with(&config, 150., 600., &opts).unwrap()
+    };
+    let mut pipe = build();
+    let mut map = tracker();
+    for i in 1..=200 {
+        pipe.process(&MockDevice::scan_frame(&config, &first, i), &mut map).unwrap();
+    }
+    map.flush();
+    let pictures = pipe.rgb_keyframes().to_vec();
+    assert!(map.picture_views().len() > 10);
+    let base = MockDevice::scan_truth(&config, &first, 1).inverse();
+
+    let mut pipe = build();
+    assert!(map.begin_locating());
+    pipe.start_locating(&map);
+    pipe.restore_colour_views(&map, &pictures);
+    let mut placed = None;
+    for step in 0..count {
+        let mut frame = MockDevice::scan_frame(&config, &second, 30 + step);
+        (frame.frame_index, frame.timestamp_ms) = (step + 1, second.period_ms * (step + 1));
+        frame.color.as_mut().unwrap().timestamp_ms = frame.timestamp_ms;
+        let status = pipe.process(&frame, &mut map).unwrap();
+        if !map.is_locating() && status.state != TrackingState::Lost {
+            let at = MockDevice::scan_truth(&config, &second, 30 + step);
+            let deg = status.current_pose.rotation.angle_between(base.rotation * at.rotation).to_degrees();
+            let mm = status.current_pose.translation.distance(base.transform_point3(at.translation));
+            assert!(deg <= 3. && mm <= 15., "wrong at {step}: {deg} deg {mm} mm");
+            placed.get_or_insert(step);
+        }
+    }
+    eprintln!("hand {hand}, {farther_mm} mm farther: placed on {placed:?}");
+    placed
+}
+
+#[test]
+fn a_continued_pass_is_found_by_a_scanner_that_was_moved() {
+    for hand in [false, true] {
+        assert!(continue_moved(hand, 15., 90).is_some(), "hand {hand}");
+    }
+}
+
+/// One successful Continue of a sparse version 5 pass leaves a few views that are neighbours. Its
+/// other sides, which have none near, are still found by their shape (join review, 2027-01-01).
+#[test]
+fn a_continued_sparse_pass_stays_continuable_at_its_other_sides() {
+    let (config, mut motion) = scene(false);
+    motion.still_things = &[];
+    (motion.part.shape, motion.part.scale) = (scancraft_driver::mock::MockShape::Wedge { yaw_deg: 0 }, 0.6);
+    let mut pipe = versioned(&config, 5);
+    let mut map = tracker();
+    for i in 1..=137 {
+        pipe.process(&MockDevice::scan_frame(&config, &motion, i), &mut map).unwrap();
+    }
+    map.flush();
+    let pictures = pipe.rgb_keyframes().to_vec();
+    let continued = |map: &mut Tracker, start: u64, count: u64| {
+        let mut pipe = pipeline(&config);
+        assert!(map.begin_locating());
+        pipe.start_locating(map);
+        pipe.restore_colour_views(map, &pictures);
+        let mut placed = None;
+        for step in 0..count {
+            let mut frame = MockDevice::scan_frame(&config, &motion, start + step);
+            (frame.frame_index, frame.timestamp_ms) = (step + 1, motion.period_ms * (step + 1));
+            frame.color.as_mut().unwrap().timestamp_ms = frame.timestamp_ms;
+            let status = pipe.process(&frame, map).unwrap();
+            if !map.is_locating() && status.state != TrackingState::Lost {
+                let (deg, mm) = errors(&config, &motion, start + step, status.current_pose);
+                assert!(deg <= 3. && mm <= 15., "wrong at {step} from {start}: {deg} deg {mm} mm");
+                placed.get_or_insert(step);
+            }
+        }
+        eprintln!("from {start}: placed on {placed:?}");
+        placed
+    };
+    assert!(continued(&mut map, 61, 20).is_some());
+    assert!(!map.picture_views().is_empty());
+    assert!(continued(&mut map, 110, 70).is_some(), "another side");
+}
+
+/// Long after the shape has joined the silent pictures, a round part at a side never seen, or one
+/// whose labels repeat, is still not placed: the shape sweep's own checks refuse it.
+#[test]
+fn a_round_part_stays_refused_when_the_shape_is_asked_too() {
+    let (config, mut motion) = scene(false);
+    motion.still_things = &[];
+    let refused = |motion: &scancraft_driver::mock::MockMotion, first: u64, count: u64| {
+        let (mut map, pictures) = session(motion, first);
+        let mut pipe = pipeline(&config);
+        assert!(map.begin_locating());
+        pipe.start_locating(&map);
+        pipe.restore_colour_views(&map, &pictures);
+        let keys = map.keyframes().len();
+        for step in 0..count {
+            let mut frame = MockDevice::scan_frame(&config, motion, 121 + step);
+            (frame.frame_index, frame.timestamp_ms) = (step + 1, motion.period_ms * (step + 1));
+            frame.color.as_mut().unwrap().timestamp_ms = frame.timestamp_ms;
+            let status = pipe.process(&frame, &mut map).unwrap();
+            assert!(map.is_locating(), "placed on picture {step}");
+            // The pictures of this printed part can still answer at a side it holds.
+            assert!(!status.sides_alike, "told that it cannot be continued, picture {step}");
+        }
+        assert_eq!(map.keyframes().len(), keys);
+    };
+    // Half a turn on from a first session of 20 degrees, and on for 130 more.
+    refused(&motion, 15, 90);
+    motion.part.repeats_around_only = true;
+    motion.texture_repeat_cells = 9;
+    motion.texture_cell_mm = 38. * std::f32::consts::TAU / 36.;
+    refused(&motion, 137, 70);
+}
+
+/// A continued pass inside its turntable volume tracks a healthy scene as the first session did:
+/// where a frame has no colour matches and its shape holds the turn, the joint fit has nothing to
+/// add, and it used to follow or drop such frames (join review, 2027-01-01).
+#[test]
+fn a_continued_pass_in_its_volume_keeps_the_frames_without_colour_matches() {
+    use scancraft_driver::{mock::MockMotion, ScanConfig};
+    let config = ScanConfig { tracking: scancraft_driver::TrackingMode::Color, turntable_mode: scancraft_driver::TurntableMode::TurntableContinuous, ..Default::default() };
+    let motion = MockMotion::default();
+    let mut options = scancraft_pipeline::PipelineOptions { colour_geometry: scancraft_pipeline::ColourGeometryOptions::for_capture_version(6).unwrap(), ..Default::default() };
+    let build = |options: &_| scancraft_pipeline::pipeline_with(&config, 250., 500., options).unwrap();
+    let mut pipe = build(&options);
+    let mut map = tracker();
+    for i in 1..=300 {
+        pipe.process(&MockDevice::scan_frame(&config, &motion, i), &mut map).unwrap();
+    }
+    map.flush();
+    let pictures = pipe.rgb_keyframes().to_vec();
+    options.turntable_pass_region = pipe.turntable_object_region();
+    assert!(options.turntable_pass_region.is_some());
+    let mut pipe = build(&options);
+    assert!(map.begin_locating());
+    pipe.start_locating(&map);
+    pipe.restore_colour_views(&map, &pictures);
+    let base = MockDevice::scan_truth(&config, &motion, 1).inverse();
+    let (mut stored, mut lost) = (0, 0);
+    for step in 0..150u64 {
+        let mut frame = MockDevice::scan_frame(&config, &motion, 301 + step);
+        (frame.frame_index, frame.timestamp_ms) = (step + 1, motion.period_ms * (step + 1));
+        frame.color.as_mut().unwrap().timestamp_ms = frame.timestamp_ms;
+        let status = pipe.process(&frame, &mut map).unwrap();
+        if map.is_locating() {
+            continue;
+        }
+        if status.state == TrackingState::Lost {
+            lost += 1;
+        } else if status.keyframe.is_some() {
+            let at = MockDevice::scan_truth(&config, &motion, 301 + step);
+            let mm = status.current_pose.translation.distance(base.transform_point3(at.translation));
+            assert!(mm <= 6., "wrong at {step}: {mm} mm");
+            stored += 1;
+        }
+    }
+    eprintln!("stored {stored}, lost {lost}");
+    assert!(lost == 0 && stored >= 145, "stored {stored}, lost {lost}");
+}

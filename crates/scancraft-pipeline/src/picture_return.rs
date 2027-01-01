@@ -9,6 +9,11 @@ use scancraft_slam::{Keyframe, PictureView, MAX_PICTURE_VIEWS};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+/// A continued pass asks the pictures alone for this long. Without a proposal that passes the
+/// surface check by then, the checked shape sweep runs on the same frames as well: the pictures
+/// answer only near where one was taken, and a scanner that was moved is not near any.
+const SHAPE_TOO_AFTER_MS: u64 = 3000;
+
 /// A view made from a texture picture of frames that saved none.
 struct Older {
     view: Arc<PictureView>,
@@ -29,6 +34,8 @@ pub struct PictureReturn {
     /// [`Tracker::frames_revision`] when `waiting` was concluded.
     seen_revision: u64,
     older: Vec<Older>,
+    /// The first picture asked since the last proposal that passed the surface check.
+    unanswered_since: Option<u64>,
 }
 
 impl PictureReturn {
@@ -54,7 +61,7 @@ impl PictureReturn {
         let own: HashSet<u64> = tracker.picture_views().iter().map(|v| v.frame).collect();
         let frames = tracker.keyframes();
         let mut older: Vec<Older> = pictures.par_iter().filter_map(|p| older_view(p, frames, &own)).collect();
-        let room = MAX_PICTURE_VIEWS.saturating_sub(tracker.picture_views().len());
+        let room = MAX_PICTURE_VIEWS.saturating_sub(tracker.placed_views(tracker.picture_views()).len());
         if older.len() > room {
             let all = older.len();
             older = older.into_iter().enumerate().filter(|(i, _)| i * room / all != (i + 1) * room / all).map(|(_, o)| o).collect();
@@ -62,7 +69,13 @@ impl PictureReturn {
         self.older = older;
     }
 
+    /// Whether the pictures have been asked long enough in vain ([`SHAPE_TOO_AFTER_MS`]).
+    pub fn shape_too(&self, time_ms: u64) -> bool {
+        self.unanswered_since.is_some_and(|since| time_ms.saturating_sub(since) >= SHAPE_TOO_AFTER_MS)
+    }
+
     pub fn clear(&mut self) {
+        self.unanswered_since = None;
         self.waiting = None;
         self.search.clear_queries();
     }
@@ -86,6 +99,9 @@ impl PictureReturn {
         {
             self.waiting = None;
         }
+        let since = *self.unanswered_since.get_or_insert(frame.timestamp_ms);
+        // (A clock that went back starts over.)
+        self.unanswered_since = Some(since.min(frame.timestamp_ms));
         let views = self.views(tracker);
         let answer = self.search.find(color?, &views)?;
         let confirmed = self
@@ -101,6 +117,9 @@ impl PictureReturn {
         if status.state == TrackingState::Tracking {
             self.clear();
             return Some(status);
+        }
+        if status.relocalized {
+            self.unanswered_since = None;
         }
         if status.relocalized && self.waiting.is_none() {
             self.waiting = Some(answer);
@@ -138,10 +157,8 @@ mod tests {
     use scancraft_core::{ColorCamera, ColorFrame, PinholeIntrinsics, RgbImage};
     use scancraft_slam::{KeyframeData, TrackerConfig};
 
-    /// A picture keeps its place when frames are discarded. If the frame it was taken at was not
-    /// stored, no one frame speaks for it: it is searched only while every frame near it is kept.
-    #[test]
-    fn a_picture_between_frames_needs_every_frame_near_it() {
+    /// A stored frame of a flat wall with the scanner at `x`, and a texture picture taken there.
+    fn scene() -> (impl Fn(u64, f32) -> Keyframe, impl Fn(f32) -> RgbKeyframe) {
         let frame = |id: u64, x: f32| {
             let points = (-40i32..=40).flat_map(|i| (-32i32..=32).map(move |k| ([i as f32 * 3., 300., k as f32 * 3.], [0i8, -127, 0]))).collect();
             let pose = Transform::from_translation(Vec3::new(x, 0., 0.));
@@ -158,7 +175,30 @@ mod tests {
         });
         let data = (0..256u32).flat_map(|y| (0..320u32).flat_map(move |x| [((x / 9 * 7919 + y / 9 * 104_729) % 251) as u8; 3])).collect();
         let color = ColorFrame { image: RgbImage { width: 320, height: 256, channels: 3, data }, jpeg: None, timestamp_ms: 0, camera: Some(camera.clone()) };
-        let picture = |x: f32| RgbKeyframe::new(0, &color, camera.clone(), Transform::from_translation(Vec3::new(x, 0., 0.)), 1., 1).unwrap();
+        let picture = move |x: f32| RgbKeyframe::new(0, &color, camera.clone(), Transform::from_translation(Vec3::new(x, 0., 0.)), 1., 1).unwrap();
+        (frame, picture)
+    }
+
+    /// Views of discarded frames take no room from those the pictures give.
+    #[test]
+    fn hidden_views_leave_room_for_views_from_pictures() {
+        let (frame, picture) = scene();
+        let mut tracker = Tracker::from_keyframes(TrackerConfig::default(), vec![frame(0, 0.), frame(1, 600.)]);
+        for _ in 0..MAX_PICTURE_VIEWS {
+            let grey = std::sync::Mutex::new(vec![0; scancraft_slam::VIEW_SIZE.0 * scancraft_slam::VIEW_SIZE.1]);
+            assert!(tracker.add_picture_view(PictureView { frame: 1, grey, ..Default::default() }).is_some());
+        }
+        tracker.set_discarded(1, true);
+        let mut search = PictureReturn::default();
+        search.restore(&tracker, &[picture(0.)]);
+        assert_eq!(search.views(&tracker).len(), 1);
+    }
+
+    /// A picture keeps its place when frames are discarded. If the frame it was taken at was not
+    /// stored, no one frame speaks for it: it is searched only while every frame near it is kept.
+    #[test]
+    fn a_picture_between_frames_needs_every_frame_near_it() {
+        let (frame, picture) = scene();
         let tracker = Tracker::from_keyframes(TrackerConfig::default(), vec![frame(0, 0.), frame(1, 6.)]);
         let mut search = PictureReturn::default();
         search.restore(&tracker, &[picture(2.), picture(6.)]);

@@ -225,3 +225,22 @@ fn a_moved_scanner_still_finds_the_pass() {
     let (_, b) = split(&first, &second);
     assert!(b.tracked >= 70 && b.lost_after.is_empty() && b.max_rot_deg < 3.0 && b.max_trans_mm < 8.0, "{b:?}");
 }
+
+/// The first session of a box part takes the desk, 8 mm under the turntable top, for the support,
+/// so most of what the pass stores is turntable top. The top found by the continued session has
+/// that in its plane and is not sure before the place is; it still has to take the first turn, or
+/// nothing is placed (join review, 2027-01-01). Also with the scanner 30 mm farther.
+#[test]
+fn a_turntable_top_the_first_session_stored_does_not_keep_the_pass_from_being_found() {
+    let first = MockMotion { smooth_textured_vase: true, part: MockPart { shape: MockShape::Box, ..Default::default() }, ..MockMotion::default() };
+    for farther_mm in [0.0, 30.0] {
+        let second = MockMotion { camera_distance_mm: (farther_mm != 0.0).then_some(330.0 + farther_mm), ..first };
+        let mut session = Session::first();
+        session.run(&first, 1..=FIRST);
+        let mut continued = session.continued();
+        // Up to frame 68: later the box alone, continued or not, loses the turn.
+        let b = continued.run(&second, FIRST + 1..=68);
+        assert!(b.tracked >= 28, "{farther_mm} mm farther: {b:?}");
+        assert!(b.max_rot_deg < 3.0 && b.max_trans_mm < 8.0, "{farther_mm} mm farther: {b:?}");
+    }
+}

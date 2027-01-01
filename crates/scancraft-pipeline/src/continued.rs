@@ -18,12 +18,27 @@ const MAX_LOST_SHARE: f32 = 0.05;
 /// Share of the pass's surface that may lie in the plane itself, where the crop takes it away. The
 /// foot of a part (and a bit of platter) does; a face taken for the support holds much more.
 const MAX_BAND_SHARE: f32 = 0.35;
+/// A support square to the axis that would cut no more than this of what the views saw may well be
+/// the turntable: seen by a scanner that was moved a little since, it no longer fits them exactly.
+const MAX_LIKELY_LOST_SHARE: f32 = 0.25;
 /// Cells in which a frame's surface is compared with the pass's: points of a frame within one cell
 /// of the pass's surface are the part's.
 const CELL_MM: f32 = 10.0;
 /// Fewer points than this say nothing.
 const MIN_POINTS: usize = 100;
 const SAMPLE: usize = 6000;
+
+/// What the pass's views say about a support found before the place is ([`PassSurface::judge`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Fit {
+    /// It cuts the frames that look for the place.
+    Fits,
+    /// Square to the axis with little of the pass under it: likely the turntable, above all if the
+    /// first session took the desk under it for the support. It takes the first turn.
+    Likely,
+    /// A face of the part, or the platter seen by a scanner that was moved far. A later turn.
+    Doubtful,
+}
 
 /// What the pass held when the session began to look for its place.
 pub(crate) struct PassSurface {
@@ -130,16 +145,17 @@ impl PassSurface {
     /// The check that is possible before the place is found, `region` in the sensor frame: size
     /// and tilt against what the pass's views saw. A real support fails it too once the scanner
     /// was moved, so a failure is no refusal: see `TurntableFilter::doubtful`.
-    pub(crate) fn fits_the_views(&self, region: &TurntableRegion) -> bool {
+    pub(crate) fn judge(&self, region: &TurntableRegion) -> Fit {
         if self.axis.is_some_and(|(_, seen)| !self.square(region.normal, seen, "used to find the place")) {
-            return false;
+            return Fit::Doubtful;
         }
         let cost = Cost::of(region, self.views.iter().copied());
-        if !cost.keeps_nearly_all() {
-            log::info!("turntable: support not used to find the place, it would cut the pass's views ({:.0} % lost, {:.0} % in its plane)",
-                100.0 * cost.lost_share(), 100.0 * cost.band_share());
+        if cost.keeps_nearly_all() {
+            return Fit::Fits;
         }
-        cost.keeps_nearly_all()
+        log::info!("turntable: support not sure yet, it would cut the pass's views ({:.0} % lost, {:.0} % in its plane)",
+            100.0 * cost.lost_share(), 100.0 * cost.band_share());
+        if cost.lost_share() <= MAX_LIKELY_LOST_SHARE { Fit::Likely } else { Fit::Doubtful }
     }
 
     /// The part in a placed frame (`points`: pass frame). The desk and the wall are not it.

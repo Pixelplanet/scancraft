@@ -514,6 +514,43 @@ fn a_file_that_cannot_be_read_costs_only_its_part_and_a_save_keeps_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A picture views file that cannot be read is no reason to ask or to refuse anything (it only
+/// helps to find a place), but a save neither removes it nor leaves it behind.
+#[test]
+fn picture_views_that_cannot_be_read_are_not_removed_by_a_save() {
+    let dir = temp_dir("unread-picture-views");
+    let folder = dir.join("Part");
+    let mut stored = rich_project(1);
+    // (A view is only taken back with the frame it was made from: the tracker stamps it.)
+    let frames = stored_keyframes(1.0).into_iter().map(scancraft_slam::Keyframe::from_data).collect();
+    let mut tracker = scancraft_slam::Tracker::from_keyframes(Default::default(), frames);
+    let view = scancraft_slam::PictureView { frame: 1, jpeg: vec![1; 40].into(), ..Default::default() };
+    let mark = tracker.add_picture_view(view).unwrap().mark;
+    stored.passes[0].picture_views = tracker.picture_views().to_vec();
+    project::save(&folder, &stored).unwrap();
+    std::fs::write(folder.join("pass-1/raw.bin"), b"the recording").unwrap();
+    let file = folder.join("pass-1/picture_views.bin");
+    let good = std::fs::read(&file).unwrap();
+    let damaged = good[..good.len() / 2].to_vec();
+    std::fs::write(&file, &damaged).unwrap();
+    let mut app = opened(&folder);
+    assert!(!app.status.contains("Could not read") && app.passes[0].continue_unread().is_none(), "{}", app.status);
+    for (notes, to) in [("changed", folder.clone()), ("changed again", dir.join("Copy"))] {
+        app.project.notes = notes.into();
+        app.save_project(to.clone());
+        finish_job(&mut app);
+        assert!(app.status.starts_with("Saved") && !app.dirty(), "{}", app.status);
+        assert_eq!(std::fs::read(to.join("pass-1/picture_views.bin")).ok().as_ref(), Some(&damaged), "{}", to.display());
+    }
+    release(&mut app);
+    // Readable again, it is back.
+    std::fs::write(&file, &good).unwrap();
+    let mut back = opened(&folder);
+    assert_eq!(back.passes[0].tracker.lock().unwrap().picture_views().iter().map(|v| v.mark).collect::<Vec<_>>(), [mark]);
+    release(&mut back);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A setting this version does not know (written by a later one) costs only itself, and a save
 /// keeps it.
 #[test]
