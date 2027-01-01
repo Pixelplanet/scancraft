@@ -95,9 +95,22 @@ impl Tracker {
         self.picture_views = views.into_iter().filter(|v| ids.contains(&v.frame)).collect();
     }
 
+    /// Where each frame that may place a picture is now: kept, and of the present world (the
+    /// poses of another one say nothing about the model).
+    pub fn placed_frames(&self) -> HashMap<u64, Transform> {
+        let present = self.world_start_keyframe_id;
+        self.keyframes.iter().filter(|k| !k.discarded && self.world_of(k.id) == present).map(|k| (k.id, k.pose)).collect()
+    }
+
     /// Those of `views` that can be searched, each with the present pose of its frame.
     pub fn placed_views(&self, views: &[Arc<PictureView>]) -> Vec<(Arc<PictureView>, Transform)> {
-        let poses: HashMap<u64, Transform> = self.keyframes.iter().map(|k| (k.id, k.pose)).collect();
+        let poses = self.placed_frames();
         views.iter().filter_map(|v| Some((v.clone(), *poses.get(&v.frame)?))).collect()
+    }
+
+    /// Goes up whenever frames are discarded, restored or removed, or a new world starts: what
+    /// was concluded from them before no longer stands.
+    pub fn frames_revision(&self) -> u64 {
+        self.frames_revision
     }
 }

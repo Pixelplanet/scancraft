@@ -37,7 +37,7 @@ Keyframes and poses were equal for v5 and v6 in all three.
 ## Checklist
 
 - [x] (a) Texture pictures back to the version 5 rule; own views in memory
-- [ ] (b) Frame identity; discard, restore, take-back, live and continued
+- [x] (b) Frame identity; discard, restore, take-back, live and continued
 - [ ] (c) Saving and reading
 - [ ] (d) Passes without a views file
 - [ ] (e) Report, limit of repeating prints, open issues

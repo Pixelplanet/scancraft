@@ -942,6 +942,8 @@ pub struct Tracker {
     place_frames: std::sync::Arc<[PlaceFrame]>,
     /// See [`Tracker::add_picture_view`].
     picture_views: Vec<std::sync::Arc<PictureView>>,
+    /// See [`Tracker::frames_revision`].
+    frames_revision: u64,
     /// See [`Tracker::begin_locating_at_hints`].
     located_by_hints: bool,
     /// Diagnostics of the fit the last registered frame was accepted from (stage S0
@@ -1055,6 +1057,7 @@ impl Tracker {
             locate_fixed: None,
             place_frames: std::sync::Arc::new([]),
             picture_views: Vec::new(),
+            frames_revision: 0,
             located_by_hints: false,
             last_fit: FitDiag::default(),
             colour_constraints: None,
@@ -1707,6 +1710,7 @@ impl Tracker {
     /// frames were discarded and the pass started over). Older frames must not be restored into
     /// this world frame.
     pub fn mark_world_start(&mut self) {
+        self.frames_revision += 1;
         self.world_start_keyframe_id = self.next_keyframe_id;
         self.enter_world(self.next_keyframe_id, self.next_keyframe_id);
     }
@@ -1790,6 +1794,7 @@ impl Tracker {
         let before = self.keyframes.len();
         self.keyframes.retain(|k| !ids.contains(&k.id));
         if self.keyframes.len() != before {
+            self.picture_views.retain(|v| !ids.contains(&v.frame));
             self.rebuild();
         }
     }
@@ -1805,6 +1810,8 @@ impl Tracker {
     /// Drop only the provisional suffix of an Auto capture. Keep earlier sessions,
     /// the registration seed and monotonically increasing IDs for the tracking log.
     pub fn rollback_capture(&mut self, start: usize) {
+        let gone: std::collections::HashSet<u64> = self.keyframes.iter().skip(start).map(|k| k.id).collect();
+        self.picture_views.retain(|v| !gone.contains(&v.frame));
         self.keyframes.truncate(start);
         self.fused.flush();
         let _ = self.fused.take_new();
@@ -1821,6 +1828,7 @@ impl Tracker {
     /// [`model_revision`](Self::model_revision) increases; callers should replace their copy of the
     /// model with [`fused_points`](Self::fused_points) (or use [`take_update`](Self::take_update)).
     fn rebuild(&mut self) {
+        self.frames_revision += 1;
         self.registration_model.edit().clear();
         self.clear_support();
         self.forget_turn();
@@ -5595,6 +5603,50 @@ mod tests {
         }
         tracker.flush();
         tracker
+    }
+
+    #[test]
+    fn picture_views_follow_their_frames() {
+        let scene = scene();
+        let mut pass = scanned_pass(&scene);
+        let ids: Vec<u64> = pass.keyframes().iter().map(|k| k.id).collect();
+        assert!(ids.len() >= 3);
+        for &frame in &ids[..3] {
+            assert!(pass.add_picture_view(PictureView { frame, ..Default::default() }).is_some());
+        }
+        assert!(pass.add_picture_view(PictureView { frame: 10_000, ..Default::default() }).is_none(), "no such frame");
+        let placed = |t: &Tracker| -> Vec<u64> { t.placed_views(t.picture_views()).iter().map(|v| v.0.frame).collect() };
+        assert_eq!(placed(&pass), ids[..3]);
+        // The place is the frame's present one.
+        let pose = pass.keyframes()[1].pose;
+        assert_eq!(pass.placed_views(pass.picture_views())[1].1, pose);
+
+        let revision = pass.frames_revision();
+        pass.set_discarded(ids[1], true);
+        assert_eq!(placed(&pass), [ids[0], ids[2]]);
+        assert!(pass.frames_revision() > revision);
+        pass.set_discarded(ids[1], false);
+        assert_eq!(placed(&pass), ids[..3], "a restored frame gives its view back");
+        pass.discard_from(ids[1]);
+        assert_eq!(placed(&pass), ids[..1]);
+
+        // A new world: the old frames' poses say nothing in it, also when they are restored.
+        pass.discard_from(ids[0]);
+        pass.mark_world_start();
+        pass.set_discarded_many(&[(ids[0], false)]);
+        assert!(placed(&pass).is_empty(), "of another world");
+        pass.set_world_start_keyframe_id(pass.world_of(ids[0]));
+        assert_eq!(placed(&pass), ids[..1]);
+
+        // Carried to a rebuilt tracker of the same frames, and gone with a removed frame.
+        let data: Vec<KeyframeData> = pass.keyframes().iter().map(Keyframe::to_data).collect();
+        let mut rebuilt = Tracker::from_keyframes(pass.config.clone(), data.into_iter().skip(1).map(Keyframe::from_data).collect());
+        rebuilt.set_picture_views(pass.picture_views().to_vec());
+        assert_eq!(rebuilt.picture_views().iter().map(|v| v.frame).collect::<Vec<_>>(), ids[1..3]);
+        pass.forget_keyframes(&ids[..1]);
+        assert_eq!(pass.picture_views().iter().map(|v| v.frame).collect::<Vec<_>>(), ids[1..3]);
+        pass.rollback_capture(0);
+        assert!(pass.picture_views().is_empty());
     }
 
     #[test]

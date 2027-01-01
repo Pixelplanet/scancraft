@@ -12,6 +12,8 @@ pub struct PictureReturn {
     pub continued: bool,
     pub search: PictureSearch,
     pub waiting: Option<Proposal>,
+    /// [`Tracker::frames_revision`] when `waiting` was concluded.
+    seen_revision: u64,
 }
 
 impl PictureReturn {
@@ -33,6 +35,10 @@ impl PictureReturn {
     ) -> Option<TrackingStatus> {
         let _span = scancraft_core::prof::span("color.picture_return");
         let color = frame.color.as_ref();
+        // A discard, a restore or a take-back since the first answer: ask again.
+        if std::mem::replace(&mut self.seen_revision, tracker.frames_revision()) != tracker.frames_revision() {
+            self.waiting = None;
+        }
         if self
             .waiting
             .as_ref()

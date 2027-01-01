@@ -17248,7 +17248,7 @@ pub(crate) mod tests {
             rgb_keyframes: kfs,
             mask: None,
             markers: Vec::new(),
-            places: Vec::new(),
+            places: Vec::new(), picture_views: Vec::new(),
         };
         let stored = crate::project::StoredProject {
             name: "desk-scene".into(),
@@ -17321,7 +17321,7 @@ pub(crate) mod tests {
             rgb_keyframes: kfs,
             mask: None,
             markers: Vec::new(),
-            places: Vec::new(),
+            places: Vec::new(), picture_views: Vec::new(),
         };
         crate::project::save(
             &dir,

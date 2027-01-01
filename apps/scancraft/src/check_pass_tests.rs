@@ -1866,3 +1866,32 @@ fn card_shows_the_shape_refusal_reason_when_colour_corrected() {
     release(&mut app);
 }
 
+
+/// The picture search's views are of the pass's frames: a checked pass holds the same frames and
+/// keeps them, at the frames' new places, through Undo too.
+#[test]
+fn a_checked_pass_keeps_the_picture_search_views() {
+    let dir = temp_dir("check-views");
+    let (mut app, _motion, id) = pass_app(&dir, false);
+    let n = keyframe_data(&app, id).len();
+    turn_frames(&mut app, id, n * 2 / 3..n, 6.0, true);
+    let frames: Vec<u64> = {
+        let mut t = pass(&app, id).tracker.lock().unwrap();
+        let ids: Vec<u64> = t.keyframes().iter().map(|k| k.id).collect();
+        let frames = vec![ids[0], ids[n - 1]];
+        for &frame in &frames {
+            t.add_picture_view(scancraft_slam::PictureView { frame, ..Default::default() }).unwrap();
+        }
+        frames
+    };
+    let views = |app: &ScanCraftApp| -> Vec<u64> { pass(app, id).tracker.lock().unwrap().picture_views().iter().map(|v| v.frame).collect() };
+    run_check(&mut app, id);
+    assert!(proposal(&app).outcome.changed(), "{}", app.status);
+    app.use_check_result();
+    assert_eq!(views(&app), frames);
+    app.undo();
+    wait_for_jobs(&mut app, JOB);
+    assert_eq!(views(&app), frames);
+    release(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
