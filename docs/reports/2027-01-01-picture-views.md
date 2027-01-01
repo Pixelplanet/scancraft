@@ -99,6 +99,8 @@ source put back.
 | `leaving_out_keyframes_drops_their_views_instead_of_corrupting_them` | bundle rule removed |
 | `an_older_pass_searches_views_made_from_its_texture_pictures` | no derived views; derived views ignoring discards (placed 178° off) |
 | `a_picture_between_frames_needs_every_frame_near_it` | the `needs` rule removed |
+| `a_version_five_pass_continues_by_shape_or_not_at_all` | the screen not told that the pictures cannot say |
+| `a_capture_seeded_from_other_passes_is_not_told_its_pictures_cannot_say` | a Same Position capture counted as a continued one |
 
 Not run against a removed rule: `picture_return_after_project_reload` (ignored test, extended with
 discard and restore across save and reopen; it passes) and the new cases of the status pill test.

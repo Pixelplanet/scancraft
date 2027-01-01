@@ -1736,7 +1736,8 @@ impl PassPipeline {
         status.laser_faint = self.depth.too_faint();
         status.room_light = self.depth.room_light();
         status.laser_progress = self.depth.calibration_progress();
-        if colour_continue && status.locating && !locate_by_picture {
+        // (A capture seeded from other passes locates too; it has no pictures of its own to miss.)
+        if colour_continue && status.locating && !locate_by_picture && !tracker.keyframes().is_empty() {
             let pictures = self.pose.as_mut().and_then(|p| p.picture_return());
             status.pictures_unusable = pictures.is_some_and(|r| !scancraft_color::picture_return::can_answer(&r.views(tracker)));
         }
