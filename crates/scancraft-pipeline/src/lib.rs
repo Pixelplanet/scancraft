@@ -573,8 +573,8 @@ pub trait PoseEstimator: Send {
     fn start_over(&mut self) {
         self.restart();
     }
-    /// The pass goes on, but what was placed at sensor `first_frame_index` and later was wrong.
-    fn forget_sides_from(&mut self, _first_frame_index: u64) {}
+    /// Called before each estimate: frames may have been discarded or restored since the last.
+    fn follow_frames(&mut self, _tracker: &Tracker) {}
     /// Forgets what this estimator placed at sensor `first_frame_index` and later. Estimators
     /// without frame-tagged state start over; colour tracking overrides this to keep its earlier
     /// views and pass-level state.
@@ -1314,9 +1314,6 @@ impl PassPipeline {
             if let Some(r) = self.pose.as_mut().and_then(|p| p.picture_return()) {
                 r.waiting = None;
             }
-            if let Some(p) = self.pose.as_mut() {
-                p.forget_sides_from(first);
-            }
             self.still_background_pictures.extend(c.forget_from(first));
             self.exported_rgb_keyframes = self.exported_rgb_keyframes.min(c.keyframes().len());
         }
@@ -1553,6 +1550,7 @@ impl PassPipeline {
             let pose_prepared = prepared.as_mut().and_then(|pf| pf.pose.take());
             let start = p.is_colour().then(std::time::Instant::now);
             p.set_outer(tracker);
+            p.follow_frames(tracker);
             let result = p.estimate_prepared(frame, &geometry, &tracker.current_pose, pose_prepared);
             self.color_estimate_ms = start.map(|t| t.elapsed().as_secs_f32() * 1000.0);
             result

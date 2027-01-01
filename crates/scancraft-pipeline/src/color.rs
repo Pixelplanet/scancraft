@@ -107,6 +107,8 @@ const MISSING_PICTURES: u32 = 5;
 pub struct ColorPoseEstimator {
     pub tracker: ColorTracker,
     pub(crate) pictures: Option<Box<crate::picture_return::PictureReturn>>,
+    /// [`Tracker::frames_revision`] the colour tracker last heard of.
+    frames_revision: Option<u64>,
     /// Estimates with at least this many inliers ...
     pub fixed_min_inliers: usize,
     /// ... and at most this RMS reprojection error (px) are used as fixed poses. Set
@@ -199,6 +201,7 @@ impl ColorPoseEstimator {
         Self {
             tracker: ColorTracker::new(cg_config.clone()),
             pictures: None,
+            frames_revision: None,
             fixed_min_inliers: 100,
             fixed_max_rms_px: 1.8,
             volume: None,
@@ -427,6 +430,7 @@ impl PoseEstimator for ColorPoseEstimator {
     }
 
     fn keep_picture(&mut self, frame: &SensorFrame, keyframe: u64, tracker: &mut Tracker) {
+        self.tracker.stored_as(keyframe);
         if let (Some(_), Some(c)) = (&self.pictures, &frame.color) {
             let _span = scancraft_core::prof::span("color.store_picture");
             let view = scancraft_color::picture_return::measured_view(keyframe, &c.image, self.tracker.pending_corners());
@@ -638,8 +642,10 @@ impl PoseEstimator for ColorPoseEstimator {
         self.tracker.forget_sides();
     }
 
-    fn forget_sides_from(&mut self, first_frame_index: u64) {
-        self.tracker.forget_sides_from(first_frame_index);
+    fn follow_frames(&mut self, tracker: &Tracker) {
+        if self.tracker.sides().is_some() && self.frames_revision.replace(tracker.frames_revision()) != Some(tracker.frames_revision()) {
+            self.tracker.set_discarded_frames(tracker.keyframes().iter().filter(|k| k.discarded).map(|k| k.id).collect());
+        }
     }
 
     fn forget_from(&mut self, first_frame_index: u64) {
@@ -760,25 +766,58 @@ mod tests {
         e
     }
 
-    #[test]
-    fn remembered_sides_outlive_a_restart_but_not_the_model() {
-        let seen = || {
-            let mut e = seeded();
-            e.tracker.reset();
-            e.tracker.remember_sides();
-            e.estimate(&colour_frame(10), &FrameGeometry::default(), &Transform::default());
-            e.observe(&colour_frame(10), &placed(Transform::default()));
-            assert_eq!(e.tracker.sides(), Some(1));
-            e
+    /// A stored frame of the fixture's surface.
+    fn stored(id: u64) -> Tracker {
+        let points = (-30i32..=30).flat_map(|i| (-30i32..=30).map(move |k| ([i as f32, 300.0, k as f32], [0i8, -127, 0]))).collect();
+        let frame = scancraft_slam::KeyframeData {
+            id,
+            pose: Transform::default(),
+            rmse_mm: 0.0,
+            visibility_conflict: 0.0,
+            new_points: 0,
+            discarded: false,
+            keyframe: true,
+            imu: None,
+            centroid: Vec3::Y * 300.0,
+            points,
+            registration: Vec::new(),
+            view: None,
+            coarse_voxels: None,
+            leave_out_still: false,
         };
-        let mut e = seen();
+        Tracker::from_keyframes(Default::default(), vec![scancraft_slam::Keyframe::from_data(frame)])
+    }
+
+    #[test]
+    fn remembered_sides_go_with_their_frames_and_their_model_not_with_a_loss() {
+        let mut tracker = stored(7);
+        let mut e = seeded();
+        e.tracker.reset();
+        e.tracker.remember_sides();
+        let picture = |e: &mut ColorPoseEstimator, tracker: &mut Tracker, keep: bool| {
+            e.follow_frames(tracker);
+            e.estimate(&colour_frame(10), &FrameGeometry::default(), &Transform::default());
+            if keep {
+                e.keep_picture(&colour_frame(10), 7, tracker);
+            }
+            e.observe(&colour_frame(10), &placed(Transform::default()));
+        };
+        picture(&mut e, &mut tracker, false);
+        assert_eq!(e.tracker.sides(), Some(0), "not stored in the model");
+        e.restart();
+        picture(&mut e, &mut tracker, true);
+        assert_eq!(e.tracker.sides(), Some(1));
         e.restart();
         assert_eq!(e.tracker.sides(), Some(1), "the pass is lost, not its model");
-        e.forget_sides_from(11);
-        assert_eq!(e.tracker.sides(), Some(1));
-        e.forget_sides_from(10);
-        assert_eq!(e.tracker.sides(), Some(0));
-        let mut e = seen();
+        // The picture that finds the place again is seen first, then the pass goes on from it.
+        e.estimate(&colour_frame(10), &FrameGeometry::default(), &Transform::default());
+        assert!(e.restart_at_picture());
+        for (discarded, known) in [(false, true), (true, false), (false, true)] {
+            tracker.set_discarded(7, discarded);
+            e.follow_frames(&tracker);
+            e.estimate(&colour_frame(11), &FrameGeometry::default(), &Transform::default());
+            assert_eq!(e.tracker.last_stats.inliers > 0, known, "discarded {discarded}");
+        }
         e.start_over();
         assert_eq!(e.tracker.sides(), Some(0));
     }
