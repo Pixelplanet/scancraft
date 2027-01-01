@@ -12,7 +12,7 @@ the app or the default for moved turns. The 240 fresh cases are still unused.
 - [x] Record the rules before measurement.
 - [x] Give the original scenes views and measure the truth and rivals on 9 + 12 + 60 cases.
 - [x] Decide whether the evidence separates right from wrong before building the judgement.
-- [ ] Record the outcome of each rule, remaining work and checks for real recordings.
+- [x] Record the outcome of each rule, remaining work and checks for real recordings.
 - [ ] Check the alignment tests and workspace, update issue 2.10.
 
 ## Rules, fixed in advance
@@ -232,3 +232,32 @@ margins separates the populations. No threshold was chosen.
 
 The unresolved question is what other measurement can identify the part's ends
 when the scanner had no clear line of sight behind a distinguishing feature.
+
+## Fixed rules and checks
+
+The measurement stop applies. “Not met” includes any rule that was never exercised.
+No production setting changed.
+
+1. **Not met.** Unchanged default results are 0/9 and 0/12 right, with 9 and 3
+   wrong Good. The moved-turn diagnostic gives 1/9 and 0/12 before any proposed
+   veto. No new ranking was built.
+2. **Not met, reserved.** The 240-case final comparison, including the base
+   count, was intentionally left for a viable judge. No new seeds used.
+3. **Not met as a full verification.** The library and app have no diff against
+   `ab039431`. On the nine and twelve, default output equals the base executable
+   on every emitted field except elapsed seconds, including the twelve pose bit
+   strings. The full 480, catalogue and ignored real-data comparisons were not
+   run after the measurement stop. The controls above are separate from that sweep.
+4. **Not met as a full verification.** The drift, cut, missing-background,
+   pass-frame and table controls are described above. No production veto exists.
+   No dedicated checks of a 2 mm sheet, specular dropout, stickers, hands, continued
+   captures or retracked passes.
+5. **Not met as a timing and determinism test.** No with-views production route
+   to benchmark. The base tool reported 15.79 s summed over the nine rows (half
+   the graph time per moving pass for triples), 26.50 s over the twelve. The
+   offline diagnostic took about 20 min 50 s for 81 cases and 4 min 50 s for
+   the dense 21, including rendering and every candidate, under concurrent load.
+   These times cannot establish a production overhead. All 628 rows of the 21
+   cases agree between the two render runs on placement errors, scores and
+   candidate verdicts. This does not test bit identity of a new judge.
+6. **Not met.** No app wiring or simulator save/reopen test after the stop.
