@@ -104,6 +104,10 @@ fn drop_spikes(report: &mut Report, frames: &[StoredFrame]) {
 const PICTURES_REFUSED: &str =
     "The colour pictures did not confirm the correction the shape proposed, so it was not used.";
 
+/// Said with a kept turntable correction that no picture pair could speak for or against.
+const PICTURES_BLIND: &str =
+    "The colour pictures could not check the whole correction. Compare New and Before before you use it.";
+
 fn decline(report: &mut Report, frames: &[StoredFrame], why: &str) {
     report.decision = Decision::Unchanged(why.into());
     report.moved = false;
@@ -169,20 +173,25 @@ fn decide(
         motion,
         Some(TurntableMode::TurntableContinuous | TurntableMode::TurntableStep)
     );
-    if pairs.len() < 3 {
-        if fixed {
-            guard(report, frames, motion);
-        }
-        return false;
-    }
     // A pass without a return cannot be judged by returns. The shape proof stands,
-    // unless it warned itself or the near pictures get clearly worse somewhere.
+    // unless it warned itself or the near pictures that see a move get clearly worse.
     if fixed && pairs.iter().filter(|p| p.distant).count() < 3 {
-        if distorts_somewhere(frames, pairs) {
+        let (tells, moved) = sight(frames, report, pairs);
+        let near: Vec<_> = (pairs.iter().zip(tells))
+            .filter_map(|(p, t)| (t && !p.distant).then_some(p))
+            .collect();
+        if distorts_somewhere(frames, &near) {
             decline(report, frames, PICTURES_REFUSED);
         } else {
             guard(report, frames, motion);
+            if report.decision == Decision::Changed && !saw_every_move(frames, report, &near, &moved)
+            {
+                report.free.push(PICTURES_BLIND.into());
+            }
         }
+        return false;
+    }
+    if pairs.len() < 3 {
         return false;
     }
     if !fixed && common_repair(frames, report, large) {
@@ -215,9 +224,34 @@ fn decide(
     fixed || (0..frames.len()).any(|i| large[i] && report.poses[i] != frames[i].data.pose)
 }
 
+/// Whether every run of neighbouring eighths with a moved frame has three of these pairs.
+fn saw_every_move(
+    frames: &[StoredFrame],
+    report: &Report,
+    pairs: &[&Comparison],
+    moved: &[bool],
+) -> bool {
+    let bin = |i: usize| i * 8 / frames.len();
+    let mut touched = [false; 8];
+    for (i, f) in frames.iter().enumerate() {
+        touched[bin(i)] |= moved[i] && !f.data.discarded && !report.set_aside[i];
+    }
+    let eighths = [0, 1, 2, 3, 4, 5, 6, 7];
+    eighths
+        .chunk_by(|&a, &b| touched[a] == touched[b])
+        .filter(|run| touched[run[0]])
+        .all(|run| {
+            let seeing = pairs
+                .iter()
+                .filter(|p| run.contains(&bin(p.a)) || run.contains(&bin(p.b)));
+            seeing.count() >= 3
+        })
+}
+
 /// Whether in some eighth of the pass the near pairs (three at least) are typically more than
-/// 1.2 times as far apart with the proposal as without.
-fn distorts_somewhere(frames: &[StoredFrame], pairs: &[Comparison]) -> bool {
+/// 1.2 times as far apart with the proposal as without. Give it the pairs that tell something:
+/// those inside a block that moved as one read the same and would outvote those across its seam.
+fn distorts_somewhere(frames: &[StoredFrame], pairs: &[&Comparison]) -> bool {
     let bin = |i: usize| i * 8 / frames.len();
     (0..8).any(|k| {
         let mut ratios: Vec<_> = pairs
@@ -333,18 +367,15 @@ fn differ(seen: &[Vec3; 7], x: &Transform, y: &Transform) -> bool {
     })
 }
 
-fn turntable(frames: &[StoredFrame], report: &Report, pairs: &[Comparison]) -> Vec<bool> {
-    // A repeated but distorted shape can close beautifully. Check short
-    // baselines for new distortion as well as returns for improvement.
-    let n = frames.len();
-    let bin = |i: usize| i * 8 / n;
+/// Which pairs tell something about the proposal, and which frames it moves.
+fn sight(frames: &[StoredFrame], report: &Report, pairs: &[Comparison]) -> (Vec<bool>, Vec<bool>) {
     let seen: Vec<_> = frames.iter().map(observed).collect();
     let delta: Vec<_> = frames
         .iter()
         .zip(&report.poses)
         .map(|(f, proposed)| super::frame_delta(&f.data.pose, proposed))
         .collect();
-    let tells: Vec<bool> = pairs
+    let tells = pairs
         .iter()
         .map(|p| {
             [p.a, p.b]
@@ -352,9 +383,18 @@ fn turntable(frames: &[StoredFrame], report: &Report, pairs: &[Comparison]) -> V
                 .any(|&i| differ(&seen[i], &delta[p.a], &delta[p.b]))
         })
         .collect();
-    let moved: Vec<bool> = (0..n)
+    let moved = (0..frames.len())
         .map(|i| differ(&seen[i], &delta[i], &Transform::default()))
         .collect();
+    (tells, moved)
+}
+
+fn turntable(frames: &[StoredFrame], report: &Report, pairs: &[Comparison]) -> Vec<bool> {
+    // A repeated but distorted shape can close beautifully. Check short
+    // baselines for new distortion as well as returns for improvement.
+    let n = frames.len();
+    let bin = |i: usize| i * 8 / n;
+    let (tells, moved) = sight(frames, report, pairs);
     // A stretch the proposal leaves where it is cannot come closer and needs no evidence:
     // taking and restoring it are the same. It neither vetoes nor hands on a refusal.
     let (mut filled, mut touched) = ([false; 8], [false; 8]);
@@ -1194,6 +1234,76 @@ mod tests {
             assert!(why.contains("colour pictures did not confirm"), "{why}");
             assert!(!why.contains("shape could not confirm"), "{why}");
         });
+    }
+
+    /// A turntable part turn of `n` frames without a return, seen 300 mm in front of the
+    /// scanner. The frames in `slid` are proposed 6 degrees off, all alike. Every other near
+    /// pair reads the same before and after; `seam` pairs cross into the slid frames.
+    fn slid_part_turn(
+        n: usize,
+        slid: std::ops::Range<usize>,
+        seam: &[(f64, f64)],
+    ) -> (Report, Vec<Transform>) {
+        let data: Vec<_> = (0..n as u64)
+            .map(|id| KeyframeData {
+                centroid: Vec3::new(0., 0., 300.),
+                ..frame(id)
+            })
+            .collect();
+        let frames: Vec<_> = data
+            .iter()
+            .map(|f| StoredFrame {
+                data: f,
+                session: 0,
+                number: f.id,
+                time_ms: 100 + 50 * f.id,
+            })
+            .collect();
+        let mut r = check([1., 2., 3.], TurntableMode::HandheldFreeform, false);
+        r.poses = (0..n)
+            .map(|i| pose(i as f32 + if slid.contains(&i) { 6. } else { 0. }))
+            .collect();
+        r.set_aside = vec![false; n];
+        r.sparse_views = false;
+        let proposed = r.poses.clone();
+        let mut pairs: Vec<_> = (0..n - 1)
+            .filter(|&i| slid.contains(&i) == slid.contains(&(i + 1)))
+            .map(|i| scored(i, i + 1, 0.5, 0.5))
+            .collect();
+        for (k, &(before, after)) in seam.iter().enumerate() {
+            pairs.push(scored(slid.start - 1 - k % 2, slid.start + k / 2, before, after));
+        }
+        let mode = Some(TurntableMode::TurntableContinuous);
+        assert!(!decide(&mut r, &frames, mode, &pairs, &vec![false; n]));
+        (r, proposed)
+    }
+
+    const CANNOT_CHECK: &str = "colour pictures could not check";
+
+    #[test]
+    fn pairs_that_cannot_see_a_move_do_not_outvote_those_across_its_seam() {
+        // A last quarter slid as one, and a short run of 6 frames in a longer pass.
+        for (n, slid) in [(32, 24..32), (160, 80..86)] {
+            let (r, _) = slid_part_turn(n, slid.clone(), &[(0.5, 5.); 3]);
+            let why = refusal(&r);
+            assert!(why.contains("colour pictures did not confirm"), "{slid:?}: {why}");
+            assert!(!r.moved && r.free.is_empty(), "{slid:?}");
+        }
+    }
+
+    #[test]
+    fn a_turntable_move_the_pictures_cannot_check_is_kept_and_said() {
+        // No pair across the seam, and two that contradict: too few to refuse the shape.
+        for seam in [&[][..], &[(0.5, 5.); 2]] {
+            let (r, proposed) = slid_part_turn(32, 24..32, seam);
+            assert_eq!(r.decision, Decision::Changed);
+            assert_eq!(r.poses, proposed);
+            assert!(r.free.iter().any(|l| l.contains(CANNOT_CHECK)), "{:?}", r.free);
+        }
+        // Three that agree have checked it.
+        let (r, proposed) = slid_part_turn(32, 24..32, &[(5., 0.5); 3]);
+        assert_eq!(r.poses, proposed);
+        assert!(r.free.is_empty(), "{:?}", r.free);
     }
 
     #[test]
