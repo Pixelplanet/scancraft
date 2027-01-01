@@ -499,8 +499,9 @@ pub trait PoseEstimator: Send {
     fn pose_required(&self) -> bool {
         false
     }
-    /// Index already measured depth-backed corners before observe consumes them.
-    fn keep_picture(&mut self, _frame: &SensorFrame, _pose: Transform) {}
+    /// Keep the picture search's view of the frame just stored as `keyframe`: before observe
+    /// consumes its measured corners.
+    fn keep_picture(&mut self, _frame: &SensorFrame, _keyframe: u64, _tracker: &mut Tracker) {}
     /// Reset the local map. True if the current observation can seed it.
     fn restart_at_picture(&mut self) -> bool { false }
     fn picture_return(&mut self) -> Option<&mut picture_return::PictureReturn> { None }
@@ -1189,13 +1190,15 @@ impl PassPipeline {
         }
     }
 
-    /// Rebuild the picture index of an earlier session in the kept model's
-    /// coordinates. Same inputs live, on replay and after a project reload.
-    pub fn restore_colour_views(&mut self, tracker: &Tracker, pictures: &[scancraft_color::RgbKeyframe]) {
+    /// Gets the picture search ready for a pass that is continued, before its first frame: what
+    /// it compares is worked out for all the pass's views at once. Same inputs live, on replay
+    /// and after a project reload.
+    pub fn restore_colour_views(&mut self, tracker: &Tracker, _pictures: &[scancraft_color::RgbKeyframe]) {
         if tracker.is_locating() {
             if let Some(r) = self.pose.as_mut().and_then(|p| p.picture_return()) {
-                r.search.restore(pictures, tracker.keyframes());
-                r.waiting = None;
+                use rayon::prelude::*;
+                tracker.picture_views().par_iter().for_each(|v| scancraft_color::picture_return::finish(v));
+                r.clear();
             }
         }
     }
@@ -1305,7 +1308,6 @@ impl PassPipeline {
         let kept = tracker.keyframes().iter().any(|k| !k.discarded);
         if let (true, Some(&(first, _)), Some(c)) = (kept, taken.first(), self.color.as_mut()) {
             if let Some(r) = self.pose.as_mut().and_then(|p| p.picture_return()) {
-                r.search.forget_from(first);
                 r.waiting = None;
             }
             self.still_background_pictures.extend(c.forget_from(first));
@@ -1325,6 +1327,9 @@ impl PassPipeline {
     /// The capture is over: what a later one needs to find its place in this pass goes to the pass's
     /// tracker ([`PoseEstimator::place_frames`]). One that never found its place leaves it as it was.
     pub fn keep_place(&mut self, tracker: &mut Tracker) {
+        for view in tracker.picture_views() {
+            scancraft_color::picture_return::release(view);
+        }
         if tracker.is_locating() {
             return;
         }
@@ -1532,7 +1537,7 @@ impl PassPipeline {
         // sweep and PlaceChecks with neither a colour start nor colour mode.
         let pictures = self.pose.as_mut().filter(|_| tracker.is_locating()).and_then(|p| p.picture_return());
         let colour_continue = pictures.is_some();
-        let locate_by_picture = pictures.is_some_and(|r| r.search.can_ask(frame.color.as_ref()));
+        let locate_by_picture = pictures.is_some_and(|r| r.search.can_ask(frame.color.as_ref(), &r.views(tracker)));
         let hint = self.pose.as_mut().filter(|_| !withheld && !colour_continue).and_then(|p| {
             p.set_turntable_region(region.as_ref());
             p.set_turntable_volume(self.depth.turntable_object_volume());
@@ -1766,8 +1771,8 @@ impl PassPipeline {
             if recovery_only || tracker.on_trial() || frozen {
                 p.observe_recovery(frame, &status);
             } else {
-                if status.keyframe.is_some() && tracker.last_fit().verdict != Some(JointVerdict::Followed) {
-                    p.keep_picture(frame, status.current_pose);
+                if let Some(id) = status.keyframe.filter(|_| tracker.last_fit().verdict != Some(JointVerdict::Followed)) {
+                    p.keep_picture(frame, id, tracker);
                 }
                 p.set_joint_decided(tracker.last_fit().verdict.filter(|_| joint_now).map(|v| v == JointVerdict::Decided));
                 p.set_decided_surface(if joint_now || p.shape_only() && p.shape_must_hold() { tracker.decided_surface() } else { &[] });
@@ -2692,17 +2697,7 @@ pub fn pipeline_with(config: &ScanConfig, min_mm: f32, max_mm: f32, options: &Pi
         TrackingMode::Color => Some(Box::new(colour_estimator(cg, config, options, min_mm, max_mm))),
     };
     // Color tracking implies colour recording (docs/architecture/scan-sessions.md section 4).
-    let color = (config.color_texture || config.tracking == TrackingMode::Color).then(|| {
-        if options.colour_geometry.picture_return && config.tracking == TrackingMode::Color && config.light != LightSource::CrossLines {
-            // The texture selector normally skips five degrees plus a
-            // sharpness window. A return needs two views within four degrees.
-            scancraft_color::ColorRecorder::new(scancraft_color::SelectorConfig {
-                min_rotation_rad: 1.25f32.to_radians(), min_translation_mm: 6., window: 1, ..Default::default()
-            })
-        } else {
-            Default::default()
-        }
-    });
+    let color = (config.color_texture || config.tracking == TrackingMode::Color).then(Default::default);
     // Marker-placed dense depth (not the marker map capture, which fuses nothing).
     let placed_by_markers = pose.as_ref().is_some_and(|p| p.marker_tracker().is_some()) && options.global_markers != GlobalMarkerStep::CaptureMap;
     let (timing, dense_marker) = match &options.marker_depth {

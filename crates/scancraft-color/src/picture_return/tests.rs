@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 use crate::{features::blob_texture, synthetic::TexturedPlane, ColorTracker, ColorTrackerConfig};
 use scancraft_core::PinholeIntrinsics;
 
@@ -34,76 +35,97 @@ fn render(dx: f32, time: u64) -> (ColorFrame, Vec<(Vec2, Vec3)>, Transform) {
     (frame, t.pending_corners().collect(), pose)
 }
 
-fn map() -> PictureSearch {
-    let mut map = PictureSearch::default();
-    for i in 0..5 {
-        let (f, points, pose) = render(i as f32, 10 * i);
-        map.store(i, &f.image, pose, points.into_iter());
-    }
-    assert!(map.has_print());
+type Views = Vec<(Arc<PictureView>, Transform)>;
+
+fn view(frame: u64, f: &ColorFrame, points: &[(Vec2, Vec3)]) -> Arc<PictureView> {
+    Arc::new(measured_view(frame, &f.image, points.iter().copied()).unwrap())
+}
+
+fn map() -> Views {
+    let map: Views = (0..5)
+        .map(|i| {
+            let (f, points, pose) = render(i as f32, 10 * i);
+            (view(i, &f, &points), pose)
+        })
+        .collect();
+    assert!(can_answer(&map));
     map
 }
 
 #[test]
 fn independent_moving_queries_need_agreeing_flow() {
-    let mut map = map();
+    let map = map();
+    let mut search = PictureSearch::default();
     let (mut f, _, _) = render(-2., 100);
-    assert!(map.find(&f).is_none());
+    assert!(search.find(&f, &map).is_none());
     f.timestamp_ms = 160;
-    assert!(map.find(&f).is_none());
+    assert!(search.find(&f, &map).is_none());
     let (f, _, truth) = render(1.3, 340);
-    let mut first = map.find(&f).unwrap();
+    let mut first = search.find(&f, &map).unwrap();
     assert!(near(truth, first.pose, 0.5, 3.));
     let (mut f, _, truth) = render(3.7, 410);
-    assert!(!map.find(&f).unwrap().confirms(&first));
+    assert!(!search.find(&f, &map).unwrap().confirms(&first));
     f.timestamp_ms = 460;
-    let second = map.find(&f).unwrap();
+    let second = search.find(&f, &map).unwrap();
     assert!(near(truth, second.pose, 0.5, 3.));
     assert!(second.confirms(&first));
     first.pose.translation.x += 8.;
     assert!(!second.confirms(&first));
     f.timestamp_ms += 401;
-    assert!(map.find(&f).is_none());
+    assert!(search.find(&f, &map).is_none());
 }
 
 #[test]
-fn duplicate_print_and_forgotten_views_cannot_vote() {
+fn duplicate_print_and_missing_views_cannot_vote() {
     let mut map = map();
+    let search = PictureSearch::default();
     let (f, p, mut pose) = render(2., 100);
     let image = small(&f.image);
-    assert!(map.neighbours(&image).is_some());
+    assert!(search.neighbours(&image, &map).is_some());
     pose.translation.x += 100.;
-    map.store(5, &f.image, pose, p.into_iter());
-    assert!(map.neighbours(&image).is_none());
-    map.forget_from(5);
-    assert!(map.neighbours(&image).is_some());
-    map.forget_from(1);
-    assert!(map.neighbours(&image).is_none());
+    map.push((view(5, &f, &p), pose));
+    assert!(search.neighbours(&image, &map).is_none());
+    assert!(search.neighbours(&image, &map[..5]).is_some());
+    assert!(search.neighbours(&image, &map[..1]).is_none());
+    assert!(!can_answer(&[map[0].clone(), map[5].clone()]));
 }
 
 #[test]
 fn all_views_and_storage_budget() {
     use std::{mem::size_of, time::Instant};
+    use scancraft_slam::MAX_PICTURE_VIEWS;
     let mut map = map();
     let (f, p, mut pose) = render(100., 100);
     let start = Instant::now();
-    for i in 5..MAX_VIEWS {
+    for i in 5..MAX_PICTURE_VIEWS {
         pose.translation.y += 1.;
-        map.store(i as u64, &f.image, pose, p.iter().copied());
+        map.push((view(i as u64, &f, &p), pose));
     }
-    let bytes = MAX_VIEWS
-        * (size_of::<View>() + W * H + 80 * 64 * 4 + MAX_CORNERS * size_of::<(Vec2, Vec3)>());
-    assert!(bytes < 60_000_000);
-    eprintln!("{} bytes, store {:?}", bytes, start.elapsed() / 395);
+    let measured = start.elapsed() / 395;
+    let start = Instant::now();
+    for (v, _) in &map {
+        finish(v);
+    }
+    let finished = start.elapsed() / 400;
+    // A view holds its corners, its kept picture and the thumbnail; the search a few decoded
+    // pictures and the queries.
+    let kept = map.iter().map(|(v, _)| encoded(v).len()).max().unwrap();
+    let bytes = MAX_PICTURE_VIEWS
+        * (size_of::<PictureView>() + kept.max(VIEW_BYTES - MAX_CORNERS * 10) + 80 * 64 * 4 + MAX_CORNERS * size_of::<ViewCorner>())
+        + (GREY_CACHE + 16) * W * H;
+    assert!(bytes < 60_000_000, "{bytes}");
+    assert!(map.iter().all(|(v, _)| encoded(v).len() + v.corners.len() * 10 + 64 <= VIEW_BYTES));
+    eprintln!("{bytes} bytes, largest picture {kept}, view {measured:?}, kept in {finished:?}");
     let (mut a, _, _) = render(0., 100);
     let (mut b, _, _) = render(3., 200);
+    let mut search = PictureSearch::default();
     let mut times = vec![];
     for i in 0..20 {
         a.timestamp_ms = i * 600 + 100;
         b.timestamp_ms = i * 600 + 340;
-        map.find(&a);
+        search.find(&a, &map);
         let start = Instant::now();
-        assert!(map.find(&b).is_some());
+        assert!(search.find(&b, &map).is_some());
         times.push(start.elapsed());
     }
     times.sort();

@@ -188,6 +188,7 @@ fn continue_printed_writes_only_at_known_sides() {
     motion.still_things = &[];
     let (mut original, pictures) = session(&motion, 137);
     let keys = original.keyframes().to_vec();
+    let views = original.picture_views().to_vec();
     resume(&mut original, &pictures, &motion, 121, 0, true);
     for (start, refuse) in [(61, 0), (201, 38)] {
         let mut map = Tracker::from_keyframes(
@@ -197,6 +198,8 @@ fn continue_printed_writes_only_at_known_sides() {
             },
             keys.clone(),
         );
+        // (A rebuilt tracker keeps the pass's views, as the app's rebuilds do.)
+        map.set_picture_views(views.clone());
         resume(&mut map, &pictures, &motion, start, refuse, true);
     }
 }
@@ -274,4 +277,37 @@ fn continued_colour_keeps_joint_evidence_inside_the_pass_volume() {
     }
     eprintln!("pass volume: placed {placed}, joint {joint}, stored {fused}, worst {worst:?}");
     assert!(joint >= 20 && fused > 0);
+}
+
+/// The picture search keeps views of its own: the texture pictures are chosen, numbered and
+/// stored as in version 5, and tracking is what it was.
+#[test]
+fn texture_pictures_are_those_of_version_five() {
+    for hand in [false, true] {
+        let (config, motion) = scene(hand);
+        let run = |version| {
+            let mut pipe = versioned(&config, version);
+            let mut map = tracker();
+            for i in 1..=48 {
+                let f = MockDevice::scan_frame(&config, &motion, i);
+                pipe.process(&f, &mut map).unwrap();
+            }
+            let pictures: Vec<_> = pipe
+                .rgb_keyframes()
+                .iter()
+                .map(|p| (p.id, p.depth_frame_index, p.timestamp_ms, p.sensor_pose, p.jpeg.clone()))
+                .collect();
+            (map, pictures)
+        };
+        let (old_map, old) = run(5);
+        let (map, new) = run(6);
+        assert!(old.len() >= 5);
+        assert_eq!(new, old, "handheld {hand}");
+        let poses = |t: &Tracker| -> Vec<_> { t.keyframes().iter().map(|k| (k.id, k.pose)).collect() };
+        assert_eq!(poses(&map), poses(&old_map), "handheld {hand}");
+        assert!(old_map.picture_views().is_empty(), "version 5 keeps no views");
+        let views: Vec<u64> = map.picture_views().iter().map(|v| v.frame).collect();
+        let keys: Vec<u64> = map.keyframes().iter().map(|k| k.id).collect();
+        assert_eq!(views, keys, "one view for each stored frame, handheld {hand}");
+    }
 }

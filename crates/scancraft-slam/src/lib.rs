@@ -14,6 +14,7 @@ pub mod carve;
 pub mod colour_constraints;
 mod fusion;
 mod place;
+mod picture_views;
 mod recovery;
 mod still;
 pub mod icp;
@@ -36,6 +37,7 @@ use rayon::prelude::*;
 use std::sync::{Arc, OnceLock};
 pub use carve::FreeSpaceView;
 pub use place::{poses_key, PictureFeature, PlaceFrame};
+pub use picture_views::{PictureView, ViewCorner, MAX_PICTURE_VIEWS, VIEW_SIZE};
 pub use point_to_plane::{align_joint, AlignResult, ColourTerms, JointDiag, JointResult};
 use scancraft_core::{BackProjection, DepthMap, EdgeFilter, ImuSample, PinholeIntrinsics, Point3D, PointCloud, Transform};
 pub use still::{PartWindow, StillLimit, StillOut, WindowVerdict};
@@ -938,6 +940,8 @@ pub struct Tracker {
     locate_fixed: Option<(u64, Transform)>,
     /// See [`Tracker::set_place_frames`].
     place_frames: std::sync::Arc<[PlaceFrame]>,
+    /// See [`Tracker::add_picture_view`].
+    picture_views: Vec<std::sync::Arc<PictureView>>,
     /// See [`Tracker::begin_locating_at_hints`].
     located_by_hints: bool,
     /// Diagnostics of the fit the last registered frame was accepted from (stage S0
@@ -1050,6 +1054,7 @@ impl Tracker {
             refused_fixed_jump: None,
             locate_fixed: None,
             place_frames: std::sync::Arc::new([]),
+            picture_views: Vec::new(),
             located_by_hints: false,
             last_fit: FitDiag::default(),
             colour_constraints: None,

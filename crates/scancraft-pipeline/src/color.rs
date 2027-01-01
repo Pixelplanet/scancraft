@@ -426,10 +426,14 @@ impl PoseEstimator for ColorPoseEstimator {
         self.pictures.as_deref_mut()
     }
 
-    fn keep_picture(&mut self, frame: &SensorFrame, pose: Transform) {
-        if let (Some(r), Some(c)) = (&mut self.pictures, &frame.color) {
+    fn keep_picture(&mut self, frame: &SensorFrame, keyframe: u64, tracker: &mut Tracker) {
+        if let (Some(_), Some(c)) = (&self.pictures, &frame.color) {
             let _span = scancraft_core::prof::span("color.store_picture");
-            r.search.store(frame.frame_index, &c.image, pose, self.tracker.pending_corners());
+            let view = scancraft_color::picture_return::measured_view(keyframe, &c.image, self.tracker.pending_corners());
+            if let Some(view) = view.and_then(|v| tracker.add_picture_view(v)) {
+                // Off the tracking thread: encoding it is more than a tracked frame may cost.
+                rayon::spawn(move || scancraft_color::picture_return::finish(&view));
+            }
         }
     }
 

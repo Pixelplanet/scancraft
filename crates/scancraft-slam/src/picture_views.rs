@@ -1,0 +1,103 @@
+//! The small pictures the picture search compares with (a lost Color scan, a continued Color pass).
+//! One view belongs to one stored frame of the pass. It keeps no place of its own: where one is
+//! needed, the frame's present pose is taken ([`Tracker::placed_views`]). So whatever moves,
+//! discards or restores frames says it for the views too. The search itself is in `scancraft-color`.
+
+use super::*;
+use glam::Vec2;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// The picture the search compares, grey, px.
+pub const VIEW_SIZE: (usize, usize) = (320, 256);
+/// At most this many views per pass.
+pub const MAX_PICTURE_VIEWS: usize = 400;
+
+const PIXEL_STEPS: f32 = 64.;
+/// (The centre of a corner at the picture's edge can lie just outside it.)
+const PIXEL_OFFSET: f32 = 1.;
+const POINT_STEPS: f32 = 32.;
+
+/// A corner of the picture with its measured surface point, quantised as it is saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewCorner {
+    /// In the small picture, 1/64 px.
+    pub pixel: [u16; 2],
+    /// In the scanner's frame of the view's stored frame, 1/32 mm.
+    pub point: [i16; 3],
+}
+
+impl ViewCorner {
+    /// `None` if either does not fit.
+    pub fn new(pixel: Vec2, point: Vec3) -> Option<Self> {
+        let q = |v: f32, steps: f32| (v * steps).round();
+        let (u, v) = (q(pixel.x + PIXEL_OFFSET, PIXEL_STEPS), q(pixel.y + PIXEL_OFFSET, PIXEL_STEPS));
+        let p = point.to_array().map(|c| q(c, POINT_STEPS));
+        let fits = |c: f32| c >= 0. && c <= u16::MAX as f32;
+        (fits(u) && fits(v) && p.iter().all(|c| c.abs() <= i16::MAX as f32))
+            .then(|| Self { pixel: [u as u16, v as u16], point: p.map(|c| c as i16) })
+    }
+
+    pub fn pixel(&self) -> Vec2 {
+        Vec2::new(self.pixel[0] as f32, self.pixel[1] as f32) / PIXEL_STEPS - PIXEL_OFFSET
+    }
+
+    pub fn point(&self) -> Vec3 {
+        Vec3::new(self.point[0] as f32, self.point[1] as f32, self.point[2] as f32) / POINT_STEPS
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct PictureView {
+    /// The id of the stored frame. (Frame numbers start over in every capture.)
+    pub frame: u64,
+    pub corners: Box<[ViewCorner]>,
+    /// The grey picture until it is encoded.
+    pub grey: Mutex<Vec<u8>>,
+    /// The picture as it is kept, saved and searched.
+    pub jpeg: OnceLock<Vec<u8>>,
+    /// What the first sweep of the search compares, worked out from `jpeg`.
+    pub thumb: Mutex<Option<Arc<[f32]>>>,
+}
+
+impl Tracker {
+    /// Keeps `view` for the stored frame it names. `None` if there is no such frame, or if the views
+    /// already cover its place well enough.
+    pub fn add_picture_view(&mut self, view: PictureView) -> Option<Arc<PictureView>> {
+        let pose = self.keyframes.iter().rev().find(|k| k.id == view.frame)?.pose;
+        if self.picture_views.len() >= MAX_PICTURE_VIEWS {
+            // Evict the most redundant adjacent sample, keeping coverage of earlier sides even
+            // over many turns.
+            let poses: HashMap<u64, Transform> = self.keyframes.iter().map(|k| (k.id, k.pose)).collect();
+            let distance = |a: Transform, b: Transform| {
+                a.rotation.angle_between(b.rotation).to_degrees() + a.translation.distance(b.translation) / 6.
+            };
+            let at: Vec<Transform> = self.picture_views.iter().map(|v| poses.get(&v.frame).copied().unwrap_or_default()).collect();
+            let (i, d) = at.windows(2).enumerate().map(|(i, p)| (i + 1, distance(p[0], p[1]))).min_by(|a, b| a.1.total_cmp(&b.1))?;
+            if !at.iter().all(|&u| distance(u, pose) > d * 0.5) {
+                return None;
+            }
+            self.picture_views.remove(i);
+        }
+        let view = Arc::new(view);
+        self.picture_views.push(view.clone());
+        Some(view)
+    }
+
+    pub fn picture_views(&self) -> &[Arc<PictureView>] {
+        &self.picture_views
+    }
+
+    /// Keeps the views of another tracker of the same frames (a rebuild with moved poses: Check
+    /// Pass, Track Again). Those of frames this one does not have are left behind.
+    pub fn set_picture_views(&mut self, views: Vec<Arc<PictureView>>) {
+        let ids: std::collections::HashSet<u64> = self.keyframes.iter().map(|k| k.id).collect();
+        self.picture_views = views.into_iter().filter(|v| ids.contains(&v.frame)).collect();
+    }
+
+    /// Those of `views` that can be searched, each with the present pose of its frame.
+    pub fn placed_views(&self, views: &[Arc<PictureView>]) -> Vec<(Arc<PictureView>, Transform)> {
+        let poses: HashMap<u64, Transform> = self.keyframes.iter().map(|k| (k.id, k.pose)).collect();
+        views.iter().filter_map(|v| Some((v.clone(), *poses.get(&v.frame)?))).collect()
+    }
+}

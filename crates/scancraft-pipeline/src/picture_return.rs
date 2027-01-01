@@ -2,6 +2,9 @@
 //! check it never becomes a tracker hint or an input to the next solve.
 use super::{FrameGeometry, SensorFrame, Tracker, TrackingState, TrackingStatus};
 use scancraft_color::picture_return::{PictureSearch, Proposal};
+use scancraft_core::Transform;
+use scancraft_slam::PictureView;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct PictureReturn {
@@ -12,6 +15,11 @@ pub struct PictureReturn {
 }
 
 impl PictureReturn {
+    /// What can be searched now: the pass's views, each where its frame is now.
+    pub fn views(&self, tracker: &Tracker) -> Vec<(Arc<PictureView>, Transform)> {
+        tracker.placed_views(tracker.picture_views())
+    }
+
     pub fn clear(&mut self) {
         self.waiting = None;
         self.search.clear_queries();
@@ -32,7 +40,8 @@ impl PictureReturn {
         {
             self.waiting = None;
         }
-        let answer = self.search.find(color?)?;
+        let views = self.views(tracker);
+        let answer = self.search.find(color?, &views)?;
         let confirmed = self
             .waiting
             .as_ref()
