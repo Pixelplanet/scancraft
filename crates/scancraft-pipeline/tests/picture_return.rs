@@ -553,3 +553,18 @@ fn an_older_pass_searches_views_made_from_its_texture_pictures() {
         assert_eq!(continued(&mut map, &moved, start, count), expect, "from {start}");
     }
 }
+
+#[test]
+fn a_capture_seeded_from_other_passes_is_not_told_its_pictures_cannot_say() {
+    let (config, mut motion) = scene(false);
+    motion.still_things = &[];
+    let (pass, _) = session(&motion, 15);
+    let points: Vec<_> = pass.fused_points().iter().map(|p| (p.position.into(), p.normal.into())).collect();
+    let views: Vec<_> = pass.keyframes().iter().map(|k| scancraft_slam::SeedView { pose: k.pose, imu: None, centroid: k.centroid() }).collect();
+    let mut map = tracker();
+    assert!(map.seed_model(&points, &views));
+    let mut pipe = pipeline(&config);
+    pipe.start_locating(&map);
+    let status = pipe.process(&MockDevice::scan_frame(&config, &motion, 121), &mut map).unwrap();
+    assert!(status.locating && !status.pictures_unusable);
+}

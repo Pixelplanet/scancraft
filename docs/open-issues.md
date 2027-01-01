@@ -2278,3 +2278,15 @@ window from (only hand-turned passes keep one).
 - The memory estimate of old trackers in the history is coarse; steps drop later than they could.
 - Turntable recordings after a Track Again result for the object alone: compare poses, held frames,
   points left out and the one-layer choice with an untouched pass, on real recordings.
+
+### 4.31 Picture search: limits of finding a Color pass again ([report](reports/2027-01-01-picture-views.md)) — open
+
+- A print that repeats exactly, with its other copies not yet scanned, can place a continued or lost pass
+  90° or 180° off. No picture method can tell the copies apart: a limit, not planned to be fixed.
+- A pass scanned before capture version 6 can have some texture pictures 2.4° apart and others much
+  farther. It then searches its pictures, and a shaped part seen where only one picture is near waits,
+  although the shape could place it. Letting the shape decide there would give up the rule that an
+  unfamiliar printed side waits.
+- Not yet tried: a scanner, real recordings, the messages in a window, and the time to make views from
+  full-size texture pictures at Continue Pass.
+
