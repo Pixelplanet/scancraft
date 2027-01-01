@@ -409,7 +409,7 @@ impl PictureSearch {
         let mut nearby = vec![false; W * H];
         for v in &views {
             for &(p, _) in &v.corners {
-                let (x, y) = (p.x as usize, p.y as usize);
+                let (x, y) = ((p.x as usize).min(W - 1), (p.y as usize).min(H - 1));
                 for r in y.saturating_sub(6)..=(y + 6).min(H - 1) {
                     nearby[r * W + x.saturating_sub(6)..r * W + (x + 7).min(W)].fill(true);
                 }
@@ -420,26 +420,56 @@ impl PictureSearch {
             .filter(|&(_, x, y)| nearby[y * W + x])
             .take(MAX_QUERY)
             .map(|(_, x, y)| Vec2::new(x as f32, y as f32))
-            .filter(|&p| a.link(&b, p).is_some_and(|q| q.distance(p) > MOTION_PX))
+            .filter_map(|p| {
+                let template = a.prepare(p)?;
+                let q = a.link(&b, p, Some(&template))?;
+                (q.distance(p) > MOTION_PX).then_some((p, template))
+            })
             .collect();
         if moving.len() < MIN_PAIRS {
             return None;
         }
         let mut pairs = Vec::new();
+        // Insert each flow end into every cell its association disc can
+        // touch. Preserve link order for exact ties and still check the
+        // original subpixel distance. Empty cells cost no distance tests.
+        const CELL: usize = 8;
+        const STRIDE: usize = W.div_ceil(CELL);
+        let mut bins = vec![Vec::new(); STRIDE * H.div_ceil(CELL)];
         for (tag, view) in views.iter().enumerate() {
             let target = Pyramid::new(&view.image);
-            let links: Vec<_> = moving
-                .iter()
-                .filter_map(|&p| Some((p, a.link(&target, p)?)))
-                .collect();
-            if links.len() < 4 {
+            for bin in &mut bins {
+                bin.clear();
+            }
+            let mut count = 0;
+            for (p, template) in &moving {
+                let Some(q) = a.link(&target, *p, Some(template)) else {
+                    continue;
+                };
+                count += 1;
+                // Pad by one pixel to keep points on a floating-point boundary.
+                let cells = |x: f32, extent: usize| {
+                    let pad = ASSOCIATION_PX + 1.;
+                    (x - pad) as usize / CELL..=((x + pad) as usize).min(extent - 1) / CELL
+                };
+                for y in cells(q.y, H) {
+                    for x in cells(q.x, W) {
+                        bins[y * STRIDE + x].push((*p, q));
+                    }
+                }
+            }
+            if count < 4 {
                 continue;
             }
             for &(pixel, world) in &view.corners {
-                let &(p, q) = links.iter().min_by(|a, b| {
+                let cell = (pixel.y as usize).min(H - 1) / CELL * STRIDE
+                    + (pixel.x as usize).min(W - 1) / CELL;
+                let Some(&(p, q)) = bins[cell].iter().min_by(|a, b| {
                     a.1.distance_squared(pixel)
                         .total_cmp(&b.1.distance_squared(pixel))
-                })?;
+                }) else {
+                    continue;
+                };
                 if q.distance(pixel) <= ASSOCIATION_PX {
                     let uv = p + (pixel - q);
                     pairs.push(Pair {
@@ -560,7 +590,9 @@ impl Proposal {
         let mut tested = 0;
         let mut good = Vec::new();
         for &(uv, world) in self.inliers.iter().take(100) {
-            let Some(q) = a.link(&b, uv) else { continue };
+            let Some(q) = a.link(&b, uv, None) else {
+                continue;
+            };
             tested += 1;
             if q.distance(uv) > MOTION_PX
                 && first

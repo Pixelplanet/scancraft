@@ -26,7 +26,7 @@ Budget 60 MB for 400 views, 25 ms per lost picture on one core, median tracking 
 
 320 × 256 grey, normalized high-pass 80 × 64 thumbnails, all views scored. Up to five neighbours within 4° and 25 mm, best ≥0.70, neighbours ≥0.60, veto another peak within 0.012. Three levels of bidirectional flow. Distances scale with the image grid. Require 20 moving corners, 20 inliers and half the pairs, two contributing views, minor spread ≥35 original px. Local RANSAC starts at the best view, refines calibrated 2D–3D reprojection and must finish within 2.5° and 12 mm. No turn model.
 
-Release textured plane, one thread, 400 views including distractors, 20 successful searches. Median 12.24 ms, maximum 14.77 ms. Mean store 0.84 ms at 640 × 512 with corners already measured. View payload upper bound 50.62 MB plus query history (16 grey pictures at most).
+Release textured plane, one thread, 400 views including distractors, 20 successful searches. Median 7.54 ms, maximum 8.18 ms. Mean store 0.41 ms at 640 × 512 with corners already measured. View payload upper bound 50.62 MB plus query history (16 grey pictures at most).
 
 ## Lost Color
 
@@ -47,11 +47,13 @@ Requester’s offline sticker scores at e14f75c9, before the short-loss fix. Cou
 
 Controller loss at 62 s, known side from 86 s, first v6 placement at 87.9 s. Five uninterrupted recordings (5,347 pictures) matched v5 exactly in state, pose and keyframe. But after one failed fit at 25.55 s v5 tracked again 47 ms later and placed 670 more pictures. An exclusive picture search could not recognize a new side. The jar lost 41 correct placements the same way.
 
-Version 5 now tries every ordinary frame first, including its original hints and limits. A placement clears all waiting picture evidence. Only a refusal asks the search on that same frame. A miss or tentative answer never charges another loss or consumes the ordinary tracker's tentative pose. The confirmed picture can reuse its measured corners. Three simulator comparisons failed at e14f75c9 and now match v5 frame for frame (one missing depth, three single failures, and a missing depth followed by four omitted pictures). Compare state, pose, keyframe, loss count, support limit and rejection reason. Recheck all above recordings after this change.
+Version 6 now runs version 5 tracking first on every ordinary frame, including its original hints and limits. A placement clears all waiting picture evidence. Only a refusal asks the search on that same frame. A miss or tentative answer never charges another loss or consumes the ordinary tracker's tentative pose. The confirmed picture can reuse its measured corners. Three simulator comparisons failed at e14f75c9 and now match v5 frame for frame (one missing depth, three single failures, and a missing depth followed by four omitted pictures). Compare state, pose, keyframe, loss count, support limit and rejection reason. Recheck all above recordings after this change.
 
 ## Simulator
 
 Release, 66 ms per picture. With the standing cube, all six omissions (200 after frames 40/48/56 and 60 after 180/188/196) returned on picture 4, within 264 ms. Worst 0.32° and 0.68 mm after return, none wrong. The cube scene needed repeated returns in the next few pictures. A lock does not guarantee uninterrupted tracking. Handheld after 100 losses also returned on picture 4 (0.00°, 0.068 mm).
+
+One core, same six gaps, 72 calls including the model and confirmation checks. Initially two calls exceeded 25 ms (maximum 26.62 ms). Reuse forward flow patches, interpolate four pixels together in the same arithmetic order and bin candidate links spatially with the same tie order. Final median 10.67 ms, maximum 19.81 ms. Same return frames and worst errors. Median index insertion per run 0.406–0.737 ms, excluding JPEG encoding on sources that supply raw RGB. Timing depends on machine load.
 
 ## Continue Pass
 

@@ -1,7 +1,7 @@
 //! Inverse compositional Lucas–Kanade. Image coordinates refer to pixel centres.
 //! Compute the reference gradients once per level, then translate the other patch.
 use crate::image_ops::{downsample2, Gray};
-use glam::Vec2;
+use glam::{Vec2, Vec4};
 
 const SIDE: usize = 9;
 const N: usize = SIDE * SIDE;
@@ -26,16 +26,36 @@ impl<'a> Pyramid<'a> {
         }
     }
 
-    fn track(&self, other: &Self, p: Vec2) -> Option<(Vec2, f32)> {
+    // Every forward track of one query corner starts from the same
+    // three patches. The reverse track always uses its own subpixel end.
+    pub fn prepare(&self, p: Vec2) -> Option<Template> {
+        Some(Template([
+            Patch::new(&self.quarter, (p + 0.5) / 4. - 0.5)?,
+            Patch::new(&self.half, (p + 0.5) / 2. - 0.5)?,
+            Patch::new(self.base, (p + 0.5) - 0.5)?,
+        ]))
+    }
+
+    fn track(&self, other: &Self, p: Vec2, template: Option<&Template>) -> Option<(Vec2, f32)> {
         let mut delta = Vec2::ZERO;
         let mut error = 0.;
-        for (a, b, scale) in [
+        for (i, (a, b, scale)) in [
             (&self.quarter, &other.quarter, 4.),
             (&self.half, &other.half, 2.),
             (self.base, other.base, 1.),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let at = (p + 0.5) / scale - 0.5;
-            let patch = Patch::new(a, at)?;
+            let local;
+            let patch = match template {
+                Some(t) => &t.0[i],
+                None => {
+                    local = Patch::new(a, at)?;
+                    &local
+                }
+            };
             delta *= 2.;
             for _ in 0..ITERATIONS {
                 let step = patch.step(b, at + delta)?;
@@ -53,12 +73,12 @@ impl<'a> Pyramid<'a> {
         Some((p + delta, error))
     }
 
-    pub fn link(&self, other: &Self, p: Vec2) -> Option<Vec2> {
-        let (q, error) = self.track(other, p)?;
+    pub fn link(&self, other: &Self, p: Vec2, template: Option<&Template>) -> Option<Vec2> {
+        let (q, error) = self.track(other, p, template)?;
         if error >= MAX_ERROR {
             return None;
         }
-        let (back, _) = other.track(self, q)?;
+        let (back, _) = other.track(self, q, None)?;
         (back.distance(p) < ROUND_TRIP_PX).then_some(q)
     }
 }
@@ -75,7 +95,24 @@ fn sample<const S: usize>(img: &Gray, p: Vec2, mut f: impl FnMut(usize, f32)) ->
         let start = (y + row) * img.width + x;
         let top = &img.data[start..start + S + 1];
         let bottom = &img.data[start + img.width..start + img.width + S + 1];
-        for i in 0..S {
+        // Interpolate four adjacent samples together but accumulate their
+        // contributions in the original order (including at the flow gates).
+        for i in (0..S / 4 * 4).step_by(4) {
+            let load = |s: &[u8], j: usize| {
+                Vec4::new(
+                    s[j] as f32,
+                    s[j + 1] as f32,
+                    s[j + 2] as f32,
+                    s[j + 3] as f32,
+                )
+            };
+            let mix = |s: &[u8]| (1. - b.x) * load(s, i) + b.x * load(s, i + 1);
+            let z = (1. - b.y) * mix(top) + b.y * mix(bottom);
+            for (j, v) in z.to_array().into_iter().enumerate() {
+                f(row * S + i + j, v);
+            }
+        }
+        for i in S / 4 * 4..S {
             let u = (1. - b.x) * top[i] as f32 + b.x * top[i + 1] as f32;
             let v = (1. - b.x) * bottom[i] as f32 + b.x * bottom[i + 1] as f32;
             f(row * S + i, (1. - b.y) * u + b.y * v);
@@ -83,6 +120,8 @@ fn sample<const S: usize>(img: &Gray, p: Vec2, mut f: impl FnMut(usize, f32)) ->
     }
     Some(())
 }
+
+pub(super) struct Template([Patch; 3]);
 
 struct Patch {
     value: [f32; N],
