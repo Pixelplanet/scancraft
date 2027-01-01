@@ -57,6 +57,11 @@ One core, same six gaps, 72 calls including the model and confirmation checks. I
 
 ## Continue Pass
 
+**Changed by [picture-views](2027-01-01-picture-views.md):** the search now keeps its own views, tied to
+the pass's frames and saved in `picture_views.bin`, and the texture pictures follow the version 5 rule
+again. The paragraphs below about rebuilding from saved JPEGs, the 1.25° texture rule and the unchanged
+project format describe the first build.
+
 Live and replay rebuild the same index from saved JPEGs, calibration, poses and the nearest kept surface within 4° and 25 mm. Project the surface into the saved camera and exclude corners at depth jumps over 5 mm. Frame numbers can repeat across sessions. During location a printed query has to pass both checks. Fewer than two usable views or fewer than 20 query corners sends it through Feature's checked shape sweep. The ordinary Color guesses never locate a continued v6 session.
 
 The previous texture selector skipped 5° plus a sharpness window. Dense v6 Color now retains RGB at 1.25° or 6 mm with a one-frame window so two pictures can support one match. This increases JPEG storage. Older sparse projects may stay locating even on a known side. Depth keyframe selection and the project format are unchanged.
@@ -68,3 +73,10 @@ On real captures repeat the sticker scoring above, including the single failure 
 ## Joint fit after Continue Pass
 
 Measured the pass volume from 36 stored vase views, passed it into a new 28-picture session and checked against simulator truth. Before the change 25 placed, 24 stored, zero joint fits, worst 0.553° and 1.102 mm. With v6 the same 25 placed, all 24 stored frames had joint support (at least eight color observations), worst 0.352° and 0.699 mm. The first placement only locks. After location the estimator uses its joint settings and sends matches to the solver inside the volume. Keep the crop and depth requirement. Fresh supported passes, object masks and older versions retain their previous scope. Check this on real cropped passes, especially with weak print.
+
+## Limit: a print that repeats
+
+With an exactly repeating print (four equal labels, say) whose other copies have not been scanned yet,
+the search has seen one copy only and can place a continued or lost pass 90° or 180° off. No picture
+method can tell such copies apart. Once a second copy is in the views, the search refuses (the four-label
+test above scans more than half a turn first).
