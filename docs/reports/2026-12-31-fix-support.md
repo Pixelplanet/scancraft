@@ -17,6 +17,8 @@ does the same when the platter gives no depth.
   outside, at most 35 % in its plane) and the part in the placed frame. Otherwise it is dropped, the
   frames stay whole and the search goes on. A later search or correction is checked the same way.
 - A support measured in the first session stays trusted.
+- Changed after the review: what the next paragraphs say about views, hanging surface and turning
+  over holds only as corrected under "After the review".
 - Feature and Color passes, first session included: a plane with surface hanging below it (11 mm
   deep or more, a twelfth of the support's own points, outside a level floor and a round rim) is no
   support.
@@ -54,7 +56,8 @@ does the same when the platter gives no depth.
   first session. A face saved as the platter by an earlier build stays trusted when continued.
 - **A real support that is not round** (a square plate, a stand) with its underside or legs in view
   and no rim found would now be refused. No surface is lost, but the background stays in.
-- After the part was turned over, a refused platter leaves the frames whole.
+- After the part was turned over, the platter stays only where the scanner saw it before (see
+  "After the review").
 - No version flag: an older recording may replay with a different crop and therefore different poses.
 - The 5 %, 35 % and one-twelfth limits come from the simulator scenes; the first two were not varied.
 - `MockShape::Wedge` and `MockMotion::camera_elevation_deg` are new in the simulator.
@@ -74,3 +77,39 @@ does the same when the platter gives no depth.
 2. The same recordings whole, and ordinary turntable scans, Feature and Color: the platter must still
    be found. A new "surface hangs below it" line there is the risk to look for.
 3. A square or raised support, if one is used.
+
+## After the review
+
+All three findings held. Each has a test that failed before its fix.
+
+1. **A moved scanner lost the pass** (continued at 420 mm: 0 of 76 placed). A support that does not
+   fit the pass's views is no longer refused. It takes turns with whole frames (and the pass's own
+   cut) while locating and is judged at the lock in the pass's frame, where the scanner's place does
+   not matter. Test: `a_moved_scanner_still_finds_the_pass`.
+2. **A turned-over part got the old platter back** and lost the side now on top. The first session's
+   platter now takes over only from a support parallel to it (a flat top). A measured platter that
+   the scanner sees where it stood before (5 degrees, 4 mm) is kept after a turn-over, if it keeps
+   this frame's part. Tests: `a_turned_over_part_...`, `..._replaces_a_face_parallel_to_it` (unit
+   level; no turned-over part was run end to end).
+3. **Round platters on a narrower body and square plates were refused.** Where a level floor is seen
+   under a support, what hangs below it is the support's own body. A floor: within 2 degrees and at
+   least 30 % of what is seen below. Test: `a_platter_on_a_narrower_body_and_a_square_plate_are_supports`
+   (11 of its 12 cases fail without the floor). The wedge tests and the sweep of 66 yaws still take
+   no face.
+
+Moved scanner in the simulator, placed pictures of 76, base -> now: 330 and 380 mm 75 -> 75,
+420 mm 75 -> 74, 22 degrees elevation 71 -> 71. 300 mm, and 38 degrees or more, place nothing on
+either.
+
+Limits:
+
+- A square or raised support with sides of 11 mm or more in view is still refused (no crop) when no
+  floor is seen under it, or when its front takes more than 70 % of what is below.
+- A flat face parallel to the floor is judged as on the base again. The hanging rule now acts on
+  sloped faces only, or where no floor is in view.
+- A turned-over part with a moved scanner, or with a platter the first session never measured,
+  leaves the frames whole for the rest of the session.
+- A continued session that finds no support at all adopts a measured platter as before, also for a
+  turned-over part (as the base does).
+- The floor limits come from simulator and ray-cast scenes.
+
