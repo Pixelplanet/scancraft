@@ -99,14 +99,14 @@ impl ScanCraftApp {
                 Ok(result) => {
                     let key = self.proposal_job.take().map(|(k, _)| k).unwrap_or_default();
                     match result {
-                        Ok(mut p) => {
-                            for part in &mut p.parts {
-                                part.generation = self.preview_generation() | 1 << 59;
-                            }
-                            self.proposal = Some(Arc::new(p));
+                        Ok(p) => {
+                            self.show_proposal(p);
                             self.proposal_failed = None;
                         }
-                        Err(e) => {
+                        Err((e, marks)) => {
+                            if let Some(marks) = marks {
+                                self.show_proposal(marks);
+                            }
                             self.say(Tone::Error, e.clone());
                             self.proposal_failed = Some((key, e));
                         }
@@ -137,8 +137,15 @@ impl ScanCraftApp {
         let (tx, rx) = std::sync::mpsc::channel();
         self.proposal_job = Some((key, rx));
         self.rt.spawn_blocking(move || {
-            let _ = tx.send(removal::compute(spec, inputs));
+            let _ = tx.send(removal::compute(spec.clone(), inputs.clone()).map_err(|e| (e, removal::refused_marks(spec, inputs))));
         });
+    }
+
+    fn show_proposal(&mut self, mut p: Proposal) {
+        for part in &mut p.parts {
+            part.generation = self.preview_generation() | 1 << 59;
+        }
+        self.proposal = Some(Arc::new(p));
     }
 
     /// The proposal to draw: the newest one of the wanted kind (it may be a step behind the

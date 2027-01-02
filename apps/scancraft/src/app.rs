@@ -1008,8 +1008,9 @@ pub struct ScanCraftApp {
     /// The open Clean tool's removal preview (or, with no tool open, what the automatic object
     /// isolation leaves out), the newest computed; see `crate::removal`.
     pub proposal: Option<Arc<crate::removal::Proposal>>,
-    /// The proposal being computed: its key and where the result arrives.
-    pub(crate) proposal_job: Option<(u64, std::sync::mpsc::Receiver<Result<crate::removal::Proposal, String>>)>,
+    /// The proposal being computed: its key and where the result arrives (a refusal with the
+    /// marks to show meanwhile, `removal::refused_marks`).
+    pub(crate) proposal_job: Option<(u64, std::sync::mpsc::Receiver<Result<crate::removal::Proposal, (String, Option<crate::removal::Proposal>)>>)>,
     /// The Save card's background check of the folder and the target (project-app-1): the disk
     /// is never asked while the card draws.
     pub save_check: crate::storage::SaveFolderCheck,

@@ -456,8 +456,9 @@ fn repair_normals(cloud: &PointCloud, marks: &[u8]) -> (Vec<Vec3>, bool) {
     (normals, false)
 }
 
-/// Decides one target: its part, or why the tool leaves it alone.
-fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, String> {
+/// Decides one target: its part, or why the tool leaves it alone. `marks_only` paints a repair's
+/// marks and repairs nothing (the picture under a refusal).
+fn decide(spec: &Spec, input: &Input, marks_only: bool) -> Result<Result<Part, &'static str>, String> {
     if let Some(why) = input.skip {
         return Ok(Err(why));
     }
@@ -543,6 +544,7 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
                     Goes::Marked => Outcome::Remove(bits.iter().map(|b| *b != 0).collect()),
                     Goes::EverythingElse => Outcome::Remove(bits.iter().map(|b| *b == 0).collect()),
                 },
+                _ if marks_only => Outcome::Repair { cloud: (*own).clone(), moved: Vec::new(), added: 0, left: 0, largest_mm: 0.0 },
                 action => {
                     // The normals the repair reads: the cloud's own when they are real, else
                     // estimated near the marks.
@@ -645,7 +647,7 @@ fn decide(spec: &Spec, input: &Input) -> Result<Result<Part, &'static str>, Stri
 /// proposal is at hand).
 pub fn compute(spec: Spec, inputs: Vec<Input>) -> Result<Proposal, String> {
     let key = key(&spec, &inputs);
-    let decided: Vec<Result<Result<Part, &'static str>, String>> = inputs.par_iter().map(|i| decide(&spec, i)).collect();
+    let decided: Vec<Result<Result<Part, &'static str>, String>> = inputs.par_iter().map(|i| decide(&spec, i, false)).collect();
     let mut parts = Vec::new();
     let mut skipped = Vec::new();
     for (input, d) in inputs.iter().zip(decided) {
@@ -655,6 +657,18 @@ pub fn compute(spec: Spec, inputs: Vec<Input>) -> Result<Proposal, String> {
         }
     }
     Ok(Proposal { key, spec, parts, skipped })
+}
+
+/// What the view shows when `compute` refused a repair: the marks in their colour on the surface
+/// as it is, so that "mark a smaller area" has something to point at. Its key never equals the
+/// wanted one, so it is neither counted nor applied. `None` for every other tool.
+pub fn refused_marks(spec: Spec, inputs: Vec<Input>) -> Option<Proposal> {
+    if !matches!(&spec, Spec::Select { marks } if marks.action != SelectAction::Delete) {
+        return None;
+    }
+    let key = !key(&spec, &inputs);
+    let parts = inputs.par_iter().filter_map(|i| decide(&spec, i, true).ok()?.ok()).collect();
+    Some(Proposal { key, spec, parts, skipped: Vec::new() })
 }
 
 /// Apply's result from a proposal: (cleaned passes in their own frame, cleaned merged model,

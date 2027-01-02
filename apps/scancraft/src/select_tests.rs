@@ -1796,6 +1796,40 @@ fn select_flatten_refuses_a_bent_patch_with_a_sentence_with_numbers() {
     }
 }
 
+/// A refused repair keeps the marks in view: "mark a smaller area" needs something to point at.
+/// (Before, the plain surface came back with "1,702 points" marked and none to be seen.)
+#[test]
+fn select_a_refused_repair_still_shows_the_marks() {
+    let mut pts = noisy_plane(20.0, 0.5, 0.03, 17);
+    for p in pts.iter_mut() {
+        p.position[2] += 0.02 * (p.position[0] * p.position[0] + p.position[1] * p.position[1]);
+    }
+    let mut app = app_with_cloud("dome", pts);
+    open_select(&mut app, Vec3::new(0.0, 0.0, 120.0), Vec3::Z);
+    {
+        let s = app.select.as_mut().unwrap();
+        s.action = SelectAction::Flatten;
+        s.surface = FlatSurface::Plane;
+    }
+    set_marks(&mut app, |p| p.x > 0.0);
+    assert!(app.wait_for_proposal(Duration::from_secs(60)), "the preview is computed");
+    assert!(app.proposal_summary(Tool::SelectPoints).is_some_and(|s| s.contains("not flat")));
+    assert!(app.proposal_apply_blocked(Tool::SelectPoints).is_some(), "Apply stays blocked");
+    let cloud = edit_cloud(&app);
+    assert_eq!(app.display_shading(), scancraft_render::PointShading::Vertex, "or the tint is not drawn");
+    let layers = view_point_layers(&mut app);
+    let drawn = layers.iter().find(|l| l.len() == cloud.len()).expect("the pass is drawn");
+    for (p, g) in cloud.points.iter().zip(drawn.iter()) {
+        let plain = scancraft_render::GpuPoint::from_point(p);
+        assert_eq!(g.color != plain.color, p.position[0] > 0.0, "only the marked points are tinted: {:?}", p.position);
+    }
+    // The next wish replaces the picture: Delete counts the same marks.
+    app.select.as_mut().unwrap().action = SelectAction::Delete;
+    assert!(app.wait_for_proposal(Duration::from_secs(60)), "the next preview is computed");
+    assert!(app.proposal_summary(Tool::SelectPoints).is_some_and(|s| s.starts_with("Deletes")));
+    assert!(app.proposal_apply_blocked(Tool::SelectPoints).is_none());
+}
+
 /// The repair preview paints the marks: every marked point takes the move colour (a floor, so
 /// the marked area shows even where the move is tiny), movers shade brighter by distance, the
 /// unmarked points keep their colour bit for bit, and filled points show teal.
