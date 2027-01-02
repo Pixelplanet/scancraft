@@ -1174,7 +1174,7 @@ fn select_marks_version_does_not_restart_when_the_tool_reopens() {
     assert!(app.current_proposal(&spec_a).is_some(), "that proposal is current");
     // Hold the proposal job with a channel that never answers: whatever is counted next stays
     // pending, so only an old proposal could answer for the new marks.
-    let (_hold, rx) = std::sync::mpsc::channel::<Result<crate::removal::Proposal, String>>();
+    let (_hold, rx) = std::sync::mpsc::channel();
     app.proposal_job = Some((0, rx));
     // Close and reopen the tool, then mark B with one stroke of the same size and place.
     app.open_tool(Tool::SelectPoints);
